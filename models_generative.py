@@ -589,7 +589,7 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
       nbatch, steps, ntoken = out_dimensions
       seq=torch.zeros(nbatch,1,ntoken,device=device)
       pending=torch.ones(nbatch, dtype=torch.long, device=device) #open child slots per tree
-      trackers = [helpers_lundtree.TreeWalker(encoded=True) for _ in range(nbatch)]
+      trackers = [helpers_lundtree.TreeWalker(prepocessed=True) for _ in range(nbatch)]
 
       for step in range(steps):
           active = pending > 0

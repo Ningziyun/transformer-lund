@@ -80,7 +80,7 @@ def make_lundtree(input_vec, Nconst_max=100):
     splits[ii, :len(nodes)] = [int(node[1]) for node in nodes]
 
   #Encode into the model space and add the context of the next node, both need a walk over each tree
-  prepocessed, context = helpers_lundtree.preprocess__trees(features, splits)
+  prepocessed, context = helpers_lundtree.preprocess_trees(features, splits)
   tokens = np.concatenate([prepocessed, context, splits[..., None]], axis=-1).astype(np.float32)
   tokens[splits == -1] = -1 #pad
   return tokens
@@ -523,7 +523,7 @@ def get_loaders(args):
     Calls above
     '''
 
-    train_loader=get_loader(args.train_file, args)
+    train_loader=get_loader(args.train_file, args, train=True)
     test_loader=get_loader(args.test_file, args, train=False)
 
     return train_loader, test_loader

@@ -83,10 +83,10 @@ class codes_stream_dataset(helpers.block_stream_dataset):
 
 def get_code_loaders(args):
     #The tokenizer fixes the input format of the codes (needed for the validation loader and format_codes)
-    _, tok_args = models_vqvae.load_tokenizer_checkpoint(helpers.config_get(args,"tokenizer"), "cpu")
-    if args.input_format!=tok_args["input_format"]:
-        print(f"Setting --input_format {tok_args['input_format']} (from the tokenizer, was {args.input_format})", flush=True)
-        args.input_format=tok_args["input_format"]
+    _, tokenizer_args = models_vqvae.load_tokenizer_checkpoint(helpers.config_get(args,"tokenizer"), "cpu")
+    if args.input_format!=tokenizer_args["input_format"]:
+        print(f"Setting --input_format {tokenizer_args['input_format']} (from the tokenizer, was {args.input_format})", flush=True)
+        args.input_format=tokenizer_args["input_format"]
         if args.input_format=="4vec" or args.input_format=="relvec": #NOTE preprocessing is applied in the lunddata script
             args.preprocess="logstd"
 
