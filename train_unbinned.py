@@ -171,7 +171,7 @@ if __name__ == "__main__":
     # load and preprocess data
     print(f"Loading training set", flush=True)
     train_loader,test_loader=helpers.get_loaders(args)
-    X_example, mask_example, jet_example=helpers.format_input(next(iter(train_loader)), **helpers.format_input_args(args))
+    X_example, mask_example, jet_example=helpers.format_input(helpers.first_batch(train_loader), **helpers.format_input_args(args)) #without starting a buffer read
 
     #Shape for later
     input_example={"x":X_example}

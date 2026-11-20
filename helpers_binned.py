@@ -27,11 +27,12 @@ class codes_stream_dataset(helpers.block_stream_dataset):
   jet/{Pt,Eta,Phi,M} plus N_const counted from the codes.
   """
   def __init__(self, file_path, add_conditional=False, batch_size=256, shuffle=True, block_size=None,
-               blocks_per_buffer=32, drop_last=False, max_jets=None, num_workers=0):
+               blocks_per_buffer=None, buffer_bytes=None, drop_last=False, max_jets=None, num_workers=0):
     self.add_conditional=add_conditional
 
     with h5py.File(file_path,'r') as f:
       shape=f["constituents"]["codes"].shape
+      chunk_rows=helpers._chunk_rows(f["constituents"]["codes"])
       self.attrs={k: (v.item() if np.ndim(v)==0 and hasattr(v, "item") else v) for k, v in f.attrs.items()}
       self.has_cond="cond" in f
       has_jet="jet" in f and all(k in f["jet"] for k in ["Pt","Eta","Phi","M"])
@@ -42,8 +43,8 @@ class codes_stream_dataset(helpers.block_stream_dataset):
     self.n_levels=shape[2]
     self._cond_cache=None
     super(codes_stream_dataset, self).__init__(file_path, shape[0], shape[1]*shape[2]*4, batch_size=batch_size,
-        shuffle=shuffle, block_size=block_size, blocks_per_buffer=blocks_per_buffer, drop_last=drop_last,
-        max_jets=max_jets, num_workers=num_workers)
+        shuffle=shuffle, block_size=block_size, blocks_per_buffer=blocks_per_buffer, buffer_bytes=buffer_bytes,
+        drop_last=drop_last, max_jets=max_jets, num_workers=num_workers, chunk_rows=chunk_rows)
 
   def _read(self, f, blocks, need_cond=None):
     """(start, stop) row ranges -> codes [n, C, Q] int32, cond [n, 5] float32 or None"""
@@ -64,10 +65,10 @@ class codes_stream_dataset(helpers.block_stream_dataset):
       pos += e-s
     return codes, cond
 
-  def _pack(self, codes, cond):
-    codes = torch.from_numpy(codes.astype(np.int64)) #embedding lookups need long
+  def _pack_tensors(self, codes, cond):
+    codes = codes.long() #embedding lookups need long; stored as int32 in the buffer (half the memory)
     if self.add_conditional:
-      return [codes, torch.from_numpy(np.ascontiguousarray(cond))]
+      return [codes, cond]
     return codes
 
   @property
@@ -93,7 +94,7 @@ def get_code_loaders(args):
     add_conditional=(args.conditional or args.input_format=="relvec") #same rule as format_codes
     common=dict(add_conditional=add_conditional, batch_size=args.batch_size, num_workers=args.num_workers,
                 block_size=helpers.config_get(args, "block_size", None),
-                blocks_per_buffer=helpers.config_get(args, "blocks_per_buffer", 32) or 32,
+                blocks_per_buffer=helpers.config_get(args, "blocks_per_buffer", None),
                 max_jets=helpers.config_get(args, "max_jets", None))
     train_dataset = codes_stream_dataset(args.train_codes, shuffle=args.shuffle, drop_last=args.shuffle, **common)
     test_dataset = codes_stream_dataset(args.test_codes, shuffle=False, drop_last=False, **common)
@@ -104,10 +105,9 @@ def get_code_loaders(args):
         print(f"Setting --num-constituents {n_const} (from the codes file, was {args.num_constituents})", flush=True)
         args.num_constituents=n_const
 
-    #batch_size=None: the datasets already yield whole batches
-    use_cuda = str(helpers.config_get(args, "device", "") or "").startswith("cuda") or torch.cuda.is_available()
-    train_loader = DataLoader(train_dataset, batch_size=None, num_workers=args.num_workers, pin_memory=use_cuda)
-    test_loader = DataLoader(test_dataset, batch_size=None, num_workers=args.num_workers, pin_memory=use_cuda)
+    #GPU buffer (default on cuda) or CPU batches, same as the original-format loaders
+    train_loader = helpers.make_loader(train_dataset, args)
+    test_loader = helpers.make_loader(test_dataset, args)
     return train_loader,test_loader
 
 def format_codes(X, args, device):

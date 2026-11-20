@@ -183,20 +183,28 @@ def config_get(args_or_dict, key, default=None):
 # ---------------------------------------------------------------------
 # Data loaders / kinematics
 # ---------------------------------------------------------------------
-# All formats are streamed from the .h5 files written by lunddata.py: only a shuffle buffer is held in RAM,
-# never the whole file. Memory per DataLoader worker is ~2 x block_size x blocks_per_buffer jets
-# (~0.3-0.6 GB with the defaults, for any format), independent of the file size.
+# All formats are streamed from the .h5 files written by lunddata.py (or encode_vqvae.py): only a shuffle buffer
+# is held in memory, never the whole file.
 #
-#   * the file is split into contiguous blocks of `block_size` jets
-#   * each epoch the block order is shuffled; each worker reads `blocks_per_buffer` random blocks into a
-#     buffer, shuffles the jets inside it and yields ready-made batches (DataLoader uses batch_size=None)
+#   * the file is split into blocks of `block_size` contiguous jets, aligned to the file's HDF5 chunks
+#     (default ~4 MB per block, a whole number of chunks, so every chunk is read once and in one piece)
+#   * each epoch the block order is shuffled; a buffer is `blocks_per_buffer` random blocks, read in file order
 #   * lunddata.py writes the JetClass ROOT files one after the other (one process class per region of the
 #     file), so mixing many random blocks per buffer is what keeps each batch class-mixed
 #
+# Two ways of turning buffers into batches (make_loader picks one):
+#   GPU buffer (default on cuda, --gpu-buffer-gb, default 2): the DataLoader worker ONLY reads; each whole buffer
+#       is copied to the GPU, shuffled and cut into batches there, so batches arrive already on the GPU. With
+#       one worker the next buffer is read from disk while the current one is trained on. Node RAM ~2-3x the
+#       buffer (one being read + one waiting in shared memory /dev/shm), GPU memory ~1x the buffer.
+#   CPU (default on cpu, or --gpu-buffer-gb 0): each worker shuffles a ~160 MB buffer and yields CPU batches.
+#
 # Batches have the same layout as the old in-memory datasets: X, or [X, jet], [X, mask], [X, jet, mask].
 # dataset.X / .mask / .jet_data still exist for old code, as disk-backed views: slicing them
-# (dataset.X[:10000], dataset.jet_data[idx]) only reads those rows. len(dataset) is the number of
-# BATCHES (what DataLoader needs); the number of jets is dataset.n_jets.
+# (dataset.X[:10000], dataset.jet_data[idx]) only reads those rows. len(dataset) and len(loader) are the number
+# of BATCHES (an upper bound when not dropping the last partial batches); the number of jets is dataset.n_jets.
+# For storage on network file systems, rewrite old files with rechunk_h5.py (large chunks): with HDF5's
+# automatic (128 x 25) chunks a batch is hundreds of small scattered reads.
 
 def _format_spec(input_format):
     '''(h5 group, feature datasets, default pad value, truncate to num_constituents, mask rule, jet conditioning)'''
@@ -213,47 +221,69 @@ def _format_spec(input_format):
         return "lund_tree", list(helpers_lundtree.TOKEN_NAMES), -1.0, False, "last", "ptetaphi"
     raise ValueError(f"No known input format {input_format}")
 
+def _chunk_rows(dset):
+    '''jets per HDF5 chunk of a dataset (None if it is not chunked)'''
+    return dset.chunks[0] if dset.chunks else None
+
 class block_stream_dataset(torch.utils.data.IterableDataset):
     '''
     Generic block-shuffled streaming over the rows (jets) of an .h5 file. Subclasses implement
-        _read(f, blocks, **kw) -> tuple of numpy arrays (or None) with one row per jet, for the (start, stop) ranges
-        _pack(*arrays)         -> what one batch yields
-    and call super().__init__ with the number of jets and the bytes per jet (used to size the shuffle buffer).
+        _read(f, blocks, **kw)  -> tuple of numpy arrays (or None) with one row per jet, for the (start, stop) ranges
+        _pack_tensors(*tensors) -> what one batch is, from the matching torch tensors (on any device)
+    and call super().__init__ with the number of jets, the bytes per jet and the file's chunk rows.
     '''
-    BUFFER_BYTES = 160 * 1024**2 #target size of one shuffle buffer (RAM per worker is ~2-3x this)
+    BLOCK_BYTES = 4 * 1024**2        #default block size: ~4 MB, rounded to whole chunks
+    CPU_BUFFER_BYTES = 160 * 1024**2 #default buffer in CPU mode (RAM per worker is ~2-3x this)
 
     def __init__(self, file_path, n_jets, bytes_per_jet, batch_size=256, shuffle=True, block_size=None,
-                 blocks_per_buffer=32, drop_last=False, max_jets=None, num_workers=0):
+                 blocks_per_buffer=None, buffer_bytes=None, drop_last=False, max_jets=None, num_workers=0, chunk_rows=None):
         super(block_stream_dataset, self).__init__()
         self.file_path=file_path
         self.batch_size=int(batch_size)
         self.shuffle=shuffle
-        self.drop_last=drop_last #True for training: exact batch count per epoch (e.g. for OneCycleLR)
+        self.drop_last=drop_last #True for training: drop the last partial batch (per worker, or per GPU buffer)
         self.num_workers=num_workers
         self.n_jets = n_jets if max_jets is None else min(n_jets, int(max_jets))
+        self.bytes_per_jet = max(int(bytes_per_jet), 1)
+        self.chunk_rows = int(chunk_rows) if chunk_rows else 1
+        self.yield_buffers = False #set by device_buffer_loader: the worker then yields whole buffers, not batches
 
-        #Shuffle buffer = blocks_per_buffer random blocks of block_size contiguous jets. By default the block size
-        #is chosen so a buffer is ~BUFFER_BYTES whatever the jet size (lund trees are ~3x bigger than relvec jets)
-        self.blocks_per_buffer = int(blocks_per_buffer)
+        #Blocks are a whole number of HDF5 chunks and start on chunk boundaries, so no chunk is read twice
         if block_size is None:
-            block_size = int(np.clip(self.BUFFER_BYTES // (self.blocks_per_buffer * max(bytes_per_jet, 1)), 256, 16384))
+            c = self.chunk_rows
+            block_size = max(c, int(round(self.BLOCK_BYTES / self.bytes_per_jet / c)) * c)
         self.block_size = int(block_size)
         self.blocks = [(s, min(s+self.block_size, self.n_jets)) for s in range(0, self.n_jets, self.block_size)]
+        self._blocks_per_buffer_arg = blocks_per_buffer
+        self.configure_buffer(buffer_bytes)
+
+    def configure_buffer(self, buffer_bytes=None):
+        '''buffer of ~buffer_bytes (default CPU_BUFFER_BYTES), unless blocks_per_buffer was given explicitly'''
+        if self._blocks_per_buffer_arg:
+            self.blocks_per_buffer = int(self._blocks_per_buffer_arg)
+        else:
+            self.blocks_per_buffer = max(1, int((buffer_bytes or self.CPU_BUFFER_BYTES) // (self.block_size * self.bytes_per_jet)))
+        self.buffer_jets = min(self.n_jets, self.blocks_per_buffer * self.block_size)
 
     def _read(self, f, blocks, **kw):
         raise NotImplementedError
 
-    def _pack(self, *arrays):
+    def _pack_tensors(self, *tensors):
         raise NotImplementedError
+
+    def _pack(self, *arrays):
+        return self._pack_tensors(*(None if a is None else torch.from_numpy(np.ascontiguousarray(a)) for a in arrays))
 
     def __len__(self):
         '''
-        number of BATCHES per epoch, an upper bound: each worker drops (drop_last) or yields a partial
-        last batch, so with several workers there can be up to num_workers-1 batches fewer
+        number of BATCHES per epoch. With drop_last it is n_jets // batch_size, and slightly fewer batches can
+        come (one partial batch dropped per worker, or per GPU buffer); otherwise it is an upper bound
         '''
         if self.drop_last:
             return self.n_jets // self.batch_size
-        return math.ceil(self.n_jets / self.batch_size) + max(self.num_workers - 1, 0)
+        n_buffers = math.ceil(len(self.blocks) / self.blocks_per_buffer) + max(self.num_workers, 1)
+        extra = n_buffers if self.yield_buffers else max(self.num_workers - 1, 0)
+        return math.ceil(self.n_jets / self.batch_size) + extra
 
     def _plan(self):
         '''block order for this epoch (shared by all workers) and this worker's share of it'''
@@ -282,10 +312,12 @@ class block_stream_dataset(torch.utils.data.IterableDataset):
             for buffer_blocks in np.array_split(my_blocks, n_buffers): #equal-sized buffers, so the last one is mixed too
                 if len(buffer_blocks)==0:
                     continue
-                blocks = [self.blocks[b] for b in buffer_blocks]
-                if not self.shuffle:
-                    blocks.sort()
-                arrays = self._read(f, blocks)
+                #read the buffer's blocks in file order (faster I/O); the jets are shuffled afterwards
+                arrays = self._read(f, sorted(self.blocks[b] for b in buffer_blocks))
+                if self.yield_buffers: #GPU mode: whole buffer, shuffled and batched on the device
+                    yield tuple(None if a is None else torch.from_numpy(a) for a in arrays)
+                    del arrays
+                    continue
                 if carry is not None:
                     arrays = tuple(None if a is None else np.concatenate([c, a]) for c, a in zip(carry, arrays))
                 n = len(arrays[0])
@@ -298,6 +330,11 @@ class block_stream_dataset(torch.utils.data.IterableDataset):
                 del arrays
             if carry is not None and len(carry[0]) and not self.drop_last:
                 yield self._pack(*carry)
+
+    def first_batch(self):
+        '''one batch of the first jets, read directly (cheap: for model shapes / summaries, not for training)'''
+        with h5py.File(self.file_path, "r") as f:
+            return self._pack(*self._read(f, [(0, min(self.batch_size, self.n_jets))]))
 
     def _slices(self, n_jets, n_slices=128):
         '''n_slices short row ranges spread evenly over the file, n_jets rows in total'''
@@ -339,12 +376,72 @@ class block_stream_dataset(torch.utils.data.IterableDataset):
             for block in self.blocks:
                 yield self._read(f, [block], **kw)
 
+class device_buffer_loader:
+    '''
+    Loader that keeps the shuffle buffer on `device` (the GPU). The DataLoader worker only reads: each item it
+    yields is one whole buffer (blocks_per_buffer random blocks) as CPU tensors. Here the buffer is copied to the
+    device in one go, its jets are shuffled there and it is cut into batches, which come out already on the
+    device. prefetch_factor=1: with one worker the next buffer is read from disk while the current one is used.
+    Behaves like a DataLoader for the training scripts: iterate it, len(loader), loader.dataset.
+    '''
+    def __init__(self, dataset, device, num_workers=1):
+        self.dataset = dataset
+        self.device = torch.device(device)
+        self.num_workers = num_workers
+        dataset.yield_buffers = True
+        extra = dict(prefetch_factor=1) if num_workers > 0 else {}
+        self.loader = DataLoader(dataset, batch_size=None, num_workers=num_workers, pin_memory=False, **extra)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def first_batch(self):
+        b = self.dataset.first_batch()
+        to = lambda t: None if t is None else t.to(self.device)
+        return [to(t) for t in b] if isinstance(b, (list, tuple)) else to(b)
+
+    def __iter__(self):
+        ds, bs = self.dataset, self.dataset.batch_size
+        for arrays in self.loader:
+            buf = tuple(None if a is None else a.to(self.device) for a in arrays)
+            del arrays
+            n = len(buf[0])
+            order = torch.randperm(n, device=self.device) if ds.shuffle else None
+            stop = n // bs * bs if ds.drop_last else n
+            for s in range(0, stop, bs):
+                sel = slice(s, s+bs) if order is None else order[s:s+bs]
+                yield ds._pack_tensors(*(None if a is None else a[sel] for a in buf))
+            del buf, order
+
+def make_loader(dataset, args):
+    '''
+    The loader for a streaming dataset: GPU buffer (--gpu-buffer-gb, default 2 GB when the device is cuda) or the
+    CPU batches (default on cpu, or --gpu-buffer-gb 0). --num-workers DataLoader workers either way.
+    '''
+    device = str(config_get(args, "device", None) or ("cuda" if torch.cuda.is_available() else "cpu"))
+    num_workers = config_get(args, "num_workers", 0) or 0
+    gpu_gb = config_get(args, "gpu_buffer_gb", None)
+    if gpu_gb is None:
+        gpu_gb = 2.0 if device.startswith("cuda") else 0.0
+    if gpu_gb > 0:
+        dataset.configure_buffer(gpu_gb * 1024**3)
+        return device_buffer_loader(dataset, device, num_workers)
+    dataset.configure_buffer(None)
+    #batch_size=None: the dataset already yields whole batches
+    return DataLoader(dataset, batch_size=None, num_workers=num_workers, pin_memory=device.startswith("cuda"))
+
+def first_batch(loader):
+    '''one batch for model shapes / summaries without starting a full buffer read (replaces next(iter(loader)))'''
+    if hasattr(loader, "first_batch"):
+        return loader.first_batch()
+    return loader.dataset.first_batch()
+
 class jet_stream_dataset(block_stream_dataset):
     '''Jets in one of the lunddata.py formats (ktdr, 4vec, relvec, lundtree), see the notes above.'''
 
     def __init__(self, file_path, input_format, NConstituents=20, batch_size=256, shuffle=True, add_mask=False,
-                 add_conditional=False, preprocess=None, pad_value=None, block_size=None, blocks_per_buffer=32,
-                 drop_last=False, max_jets=None, num_workers=0):
+                 add_conditional=False, preprocess=None, pad_value=None, block_size=None, blocks_per_buffer=None,
+                 buffer_bytes=None, drop_last=False, max_jets=None, num_workers=0):
         self.input_format=input_format
         self.group, self.keys, default_pad, truncate, self.mask_rule, self.jet_rule = _format_spec(input_format)
         self.pad_value=float(default_pad if pad_value is None else pad_value)
@@ -355,15 +452,16 @@ class jet_stream_dataset(block_stream_dataset):
 
         #Only metadata is read here, the file is opened inside each worker (h5py handles don't survive a fork)
         with h5py.File(file_path, "r") as f:
-            shape = f[self.group][self.keys[0]].shape
+            dset = f[self.group][self.keys[0]]
+            shape, chunk_rows = dset.shape, _chunk_rows(dset)
             self.has_jet = "jet" in f
         if add_conditional and not self.has_jet:
             raise KeyError(f"{file_path} has no 'jet' group, needed for the conditioning")
         self.width = min(shape[1], int(NConstituents)) if truncate and NConstituents else shape[1]
 
         super(jet_stream_dataset, self).__init__(file_path, shape[0], self.width*self.n_features*4, batch_size=batch_size,
-            shuffle=shuffle, block_size=block_size, blocks_per_buffer=blocks_per_buffer, drop_last=drop_last,
-            max_jets=max_jets, num_workers=num_workers)
+            shuffle=shuffle, block_size=block_size, blocks_per_buffer=blocks_per_buffer, buffer_bytes=buffer_bytes,
+            drop_last=drop_last, max_jets=max_jets, num_workers=num_workers, chunk_rows=chunk_rows)
 
     def _mask(self, X):
         #Mask which stores if padded. True/False=Padded/unpadded
@@ -397,10 +495,7 @@ class jet_stream_dataset(block_stream_dataset):
         jet = self._jet(E4, mask) if E4 is not None else None
         return X, mask, jet
 
-    def _pack(self, X, mask, jet):
-        X = torch.from_numpy(np.ascontiguousarray(X))
-        mask = torch.from_numpy(np.ascontiguousarray(mask))
-        jet = None if jet is None else torch.from_numpy(np.ascontiguousarray(jet))
+    def _pack_tensors(self, X, mask, jet):
         if self.add_mask and self.add_conditional:
             return [X, jet, mask]
         elif self.add_mask:
@@ -507,16 +602,12 @@ def get_loader(filename, args, train=True):
         preprocess=config_get(args, "preprocess", False),
         pad_value=config_get(args, "pad_value", None),
         block_size=config_get(args, "block_size", None),
-        blocks_per_buffer=config_get(args, "blocks_per_buffer", 32) or 32,
+        blocks_per_buffer=config_get(args, "blocks_per_buffer", None),
         max_jets=config_get(args, "max_jets", None),
         drop_last=train and shuffle,
         num_workers=num_workers,
     )
-
-    #batch_size=None: the dataset already yields whole batches
-    use_cuda = str(config_get(args, "device", "") or "").startswith("cuda") or torch.cuda.is_available()
-    loader = DataLoader(dataset, batch_size=None, num_workers=num_workers, pin_memory=use_cuda)
-    return loader
+    return make_loader(dataset, args)
 
 def get_loaders(args):
     '''
@@ -1142,8 +1233,9 @@ def common_training_args(parser):
     parser.add_argument("--shuffle", action="store_true", default=True, help="Shuffle training loader (default: True)")
     parser.add_argument("--no-shuffle", dest="shuffle", action="store_false", help="Disable shuffle")
     parser.add_argument("--seed", type=int, default=0,help="")
-    parser.add_argument("--block-size", type=int, default=None, help="Data streaming: jets per contiguous read from the .h5 (default: sized for a ~160 MB shuffle buffer)")
-    parser.add_argument("--blocks-per-buffer", type=int, default=32, help="Data streaming: random blocks mixed per shuffle buffer (RAM per worker ~ 2-3 x block-size x this x jet size)")
+    parser.add_argument("--gpu-buffer-gb", type=float, default=None, help="Data streaming: shuffle buffer kept on the GPU, in GB (default 2 on cuda; 0 = CPU batches). Node RAM ~2-3x this")
+    parser.add_argument("--block-size", type=int, default=None, help="Data streaming: jets per contiguous read (default ~4 MB, whole HDF5 chunks)")
+    parser.add_argument("--blocks-per-buffer", type=int, default=None, help="Data streaming: random blocks per shuffle buffer (default: as many as fit the buffer size)")
     parser.add_argument("--max-jets", type=int, default=None, help="Use at most this many jets per file (quick tests)")
 
      # logging / checkpointing

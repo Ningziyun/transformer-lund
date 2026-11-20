@@ -31,9 +31,12 @@ def encode(args):
     #load model
     device = torch.device(args.device)
     model, training_args = models_vqvae.load_tokenizer_checkpoint(args.tokenizer, device)
+    
+    #Update the number of constituents embedding
+    #training_args["num_constituents"]=args["num_constituents"]
 
     # Load data in FILE ORDER: no shuffling, one reader worker, keep the last partial batch, and never inherit a --max-jets the tokenizer may have been trained with
-    loader_args = dict(training_args, shuffle=False, batch_size=args.batch_size, num_workers=min(args.num_workers, 1), max_jets=args.max_jets, device=args.device)
+    loader_args = dict(training_args, shuffle=False, batch_size=args.batch_size, num_workers=min(args.num_workers, 1), max_jets=args.max_jets, device=args.device, gpu_buffer_gb=args.gpu_buffer_gb)
     loader = helpers.get_loader(args.input, loader_args, train=False)
     dataset = loader.dataset
     N, C, Q = dataset.n_jets, dataset.width, model.Q #[Number jets, constituents, codebook levels]
@@ -119,10 +122,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", required=True, help="input .h5 (constituents/ and optionally jet/ groups)")
     parser.add_argument("--output", required=True, help="output codes .h5")
+    parser.add_argument("--num-constituents", type=int, default=20, help="Number of constituents")
     parser.add_argument("--tokenizer", required=True, help="tokenizer checkpoint from train_vqvae.py")
     parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--num-workers", type=int, default=1, help="reader workers, at most 1 so the output keeps the input order")
     parser.add_argument("--max-jets", type=int, default=None, help="encode only the first N jets (quick tests)")
+    parser.add_argument("--gpu-buffer-gb", type=float, default=None, help="input buffer kept on the GPU, in GB (default 2 on cuda; 0 = CPU batches)")
     parser.add_argument("--check", type=int, default=1000, help="jets to decode back as a sanity check (0 = skip)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",help="")
     parser.add_argument("--seed", type=int, default=0,help="")

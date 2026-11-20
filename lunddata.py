@@ -25,6 +25,7 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
     Npad_const=100
     Npad_ljp=20
     Npad_tree=2*Npad_const-1 #a full binary tree of Npad_const constituents has 2*Npad_const-1 nodes
+    CHUNK_ROWS=2048 #HDF5 chunks of CHUNK_ROWS jets x the full width (~1 MB): the training loaders read whole chunks, so few large reads instead of HDF5's automatic (128 x 25) chunks, which make streaming from network storage very slow
     Ncount=0
 
     random.seed(seed)
@@ -49,24 +50,24 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
         #If first file make the hdf5 format, fixing the size to tree length since will be 1 file
         if nfile==0:
           grp_const_train = outfile_train.create_group("constituents")
-          dset_E_train = grp_const_train.create_dataset("E", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PX_train = grp_const_train.create_dataset("PX", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PY_train = grp_const_train.create_dataset("PY", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PZ_train = grp_const_train.create_dataset("PZ", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
+          dset_E_train = grp_const_train.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PX_train = grp_const_train.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PY_train = grp_const_train.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PZ_train = grp_const_train.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_ljp_train = outfile_train.create_group("lundplane")
-          dset_kt_train = grp_ljp_train.create_dataset("kt", shape=(0, Npad_ljp),maxshape=(None, Npad_ljp), dtype="float32")
-          dset_dr_train = grp_ljp_train.create_dataset("dr", shape=(0, Npad_ljp),maxshape=(None, Npad_ljp), dtype="float32")
+          dset_kt_train = grp_ljp_train.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_ljp), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
+          dset_dr_train = grp_ljp_train.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_ljp), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
 
           grp_const_test = outfile_test.create_group("constituents")
-          dset_E_test = grp_const_test.create_dataset("E", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PX_test = grp_const_test.create_dataset("PX", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PY_test = grp_const_test.create_dataset("PY", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
-          dset_PZ_test = grp_const_test.create_dataset("PZ", shape=(0, Npad_const),maxshape=(None, Npad_const), dtype="float32")
+          dset_E_test = grp_const_test.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PX_test = grp_const_test.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PY_test = grp_const_test.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PZ_test = grp_const_test.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_ljp_test = outfile_test.create_group("lundplane")
-          dset_kt_test = grp_ljp_test.create_dataset("kt", shape=(0, Npad_ljp),maxshape=(None, Npad_ljp), dtype="float32")
-          dset_dr_test = grp_ljp_test.create_dataset("dr", shape=(0, Npad_ljp),maxshape=(None, Npad_ljp), dtype="float32")
+          dset_kt_test = grp_ljp_test.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_ljp), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
+          dset_dr_test = grp_ljp_test.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_ljp), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
 
         # Loop through all events one at at time and store jet/const info
         for index, event in enumerate(tree):
@@ -129,48 +130,48 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
         #If first file make the hdf5 format, will leave it empty in length and fill it up as we go on-the-fly
         if nfile==0:
           grp_jet_train = outfile_train.create_group("jet")
-          dset_jetE_train = grp_jet_train.create_dataset("E", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPX_train = grp_jet_train.create_dataset("PX", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPY_train = grp_jet_train.create_dataset("PY", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPZ_train = grp_jet_train.create_dataset("PZ", shape=(0,), maxshape=(None,), dtype="float32")
+          dset_jetE_train = grp_jet_train.create_dataset("E", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPX_train = grp_jet_train.create_dataset("PX", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPY_train = grp_jet_train.create_dataset("PY", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPZ_train = grp_jet_train.create_dataset("PZ", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
 
           grp_const_train = outfile_train.create_group("constituents")
-          dset_E_train = grp_const_train.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PX_train = grp_const_train.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PY_train = grp_const_train.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PZ_train = grp_const_train.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
+          dset_E_train = grp_const_train.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PX_train = grp_const_train.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PY_train = grp_const_train.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PZ_train = grp_const_train.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_relconst_train = outfile_train.create_group("relative_constituents")
-          dset_ptfrac_train = grp_relconst_train.create_dataset("ptfrac", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_deta_train = grp_relconst_train.create_dataset("deta", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_dphi_train = grp_relconst_train.create_dataset("dphi", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_m_train = grp_relconst_train.create_dataset("m", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
+          dset_ptfrac_train = grp_relconst_train.create_dataset("ptfrac", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_deta_train = grp_relconst_train.create_dataset("deta", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_dphi_train = grp_relconst_train.create_dataset("dphi", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_m_train = grp_relconst_train.create_dataset("m", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_ljp_train = outfile_train.create_group("lundplane")
-          dset_kt_train = grp_ljp_train.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_const), dtype="float32")
-          dset_dr_train = grp_ljp_train.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_const), dtype="float32")
+          dset_kt_train = grp_ljp_train.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
+          dset_dr_train = grp_ljp_train.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
 
           grp_jet_test = outfile_test.create_group("jet")
-          dset_jetE_test = grp_jet_test.create_dataset("E", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPX_test = grp_jet_test.create_dataset("PX", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPY_test = grp_jet_test.create_dataset("PY", shape=(0,), maxshape=(None,), dtype="float32")
-          dset_jetPZ_test = grp_jet_test.create_dataset("PZ", shape=(0,), maxshape=(None,), dtype="float32")
+          dset_jetE_test = grp_jet_test.create_dataset("E", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPX_test = grp_jet_test.create_dataset("PX", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPY_test = grp_jet_test.create_dataset("PY", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
+          dset_jetPZ_test = grp_jet_test.create_dataset("PZ", shape=(0,), maxshape=(None,), chunks=(CHUNK_ROWS,), dtype="float32")
 
           grp_const_test = outfile_test.create_group("constituents")
-          dset_E_test = grp_const_test.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PX_test = grp_const_test.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PY_test = grp_const_test.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_PZ_test = grp_const_test.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
+          dset_E_test = grp_const_test.create_dataset("E", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PX_test = grp_const_test.create_dataset("PX", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PY_test = grp_const_test.create_dataset("PY", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_PZ_test = grp_const_test.create_dataset("PZ", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_relconst_test = outfile_test.create_group("relative_constituents")
-          dset_ptfrac_test = grp_relconst_test.create_dataset("ptfrac", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_deta_test = grp_relconst_test.create_dataset("deta", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_dphi_test = grp_relconst_test.create_dataset("dphi", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
-          dset_m_test = grp_relconst_test.create_dataset("m", shape=(0,Npad_const), maxshape=(None, Npad_const), dtype="float32")
+          dset_ptfrac_test = grp_relconst_test.create_dataset("ptfrac", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_deta_test = grp_relconst_test.create_dataset("deta", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_dphi_test = grp_relconst_test.create_dataset("dphi", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
+          dset_m_test = grp_relconst_test.create_dataset("m", shape=(0,Npad_const), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_const), dtype="float32")
 
           grp_ljp_test = outfile_test.create_group("lundplane")
-          dset_kt_test = grp_ljp_test.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_const), dtype="float32")
-          dset_dr_test = grp_ljp_test.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_const), dtype="float32")
+          dset_kt_test = grp_ljp_test.create_dataset("kt", shape=(0,Npad_ljp), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
+          dset_dr_test = grp_ljp_test.create_dataset("dr", shape=(0,Npad_ljp), maxshape=(None, Npad_const), chunks=(CHUNK_ROWS, Npad_ljp), dtype="float32")
 
           #Full lund-tree, one dataset per token column [Njet, Npad_tree] (already preprocesses for the model, see helpers_lundtree)
           if lundtree:
@@ -180,7 +181,7 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
               grp_tree = outfile.create_group("lund_tree")
               grp_tree.attrs["description"] = "model tokens of the full C/A Lund tree, depth-first preorder with harder child first, see helpers_lundtree.py"
               for name in helpers_lundtree.TOKEN_NAMES:
-                dset_tree[name] = grp_tree.create_dataset(name, shape=(0,Npad_tree), maxshape=(None, Npad_tree), dtype="float32")
+                dset_tree[name] = grp_tree.create_dataset(name, shape=(0,Npad_tree), maxshape=(None, Npad_tree), chunks=(CHUNK_ROWS, Npad_tree), dtype="float32")
 
         #Loop over the input files in chunks via uproot
         chunk_size = 2**11

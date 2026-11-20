@@ -141,7 +141,7 @@ if __name__ == "__main__":
     # load the codes
     print(f"Loading training set", flush=True)
     train_loader,test_loader=helpers_binned.get_code_loaders(args)
-    codes_example, jet_example=helpers_binned.format_codes(next(iter(train_loader)), args, device)
+    codes_example, jet_example=helpers_binned.format_codes(helpers.first_batch(train_loader), args, device) #without starting a buffer read
 
     #Shape for later
     X_shape=codes_example.shape
