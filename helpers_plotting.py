@@ -894,7 +894,7 @@ def highlevel_plot(plot_inputs, results=None, labels=["original","generated","pr
     #Plot stuff
     for ip, xlabel in zip(range(0,Nplots), [r"$p_{T}$", r"$m$",r"$\eta$",r"$\Delta\phi$",r"$\Delta\eta$",r"$\Delta R(Constituent, jet-axis)$","Multiplicity",r"$\tau_{21}$", r"$\tau_{32}$", r"$D_2^{(\beta=1)}$", r"$m_{SD}$", r"$log(m^2/p_{T}^2)$"]):
         #Integer multiplicity gets one bin per value, equal-width bins would alternately catch one and two values
-        bins = np.arange(mins[ip]-0.5, maxs[ip]+1.5) if xlabel!="Multiplicity" else 20
+        bins = np.arange(mins[ip]-0.5, maxs[ip]+1.5) if xlabel=="Multiplicity" else 20
         hist_with_ratio(axs_list[ip], rax_list[ip], plots[ip], labels, linestyles, (mins[ip], maxs[ip]), xlabel, bins=bins)
 
     name = "highlevel"

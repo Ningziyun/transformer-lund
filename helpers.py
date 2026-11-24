@@ -734,8 +734,8 @@ def preprocess_min_max(input_format):
 
     elif input_format=="relvec":
         ptfrac_min,ptfrac_max=0.000, 1.000
-        deta_min,deta_max=-0.880, 0.880
-        dphi_min,dphi_max=-0.845, 0.845
+        deta_min,deta_max=-0.8, 0.8
+        dphi_min,dphi_max=-0.8, 0.8
         return [[ptfrac_min,ptfrac_max],[deta_min,deta_max],[dphi_min,dphi_max]]
     return None
 
@@ -757,8 +757,12 @@ def preprocess(X,input_format,method="log"):
     elif method=="logit":
         min_max=preprocess_min_max(input_format)
         for ii in range(X.shape[-1]):
-            X[...,ii]=np.log((X[...,ii]-min_max[ii][0])/(min_max[ii][1]-X[...,ii])) #log((x−a)/(b−x)) , linearize then logit
-        X[mask]=-1 #keep padding
+            eps=1e-9
+            p = (X[..., ii] - min_max[ii][0]) / (min_max[ii][1]- min_max[ii][0])
+            p = np.clip(p, eps, 1 - eps)
+            X[..., ii] = np.log(p / (1 - p))
+            #X[...,ii]=np.log((X[...,ii]-min_max[ii][0])/(min_max[ii][1]-X[...,ii])) #log((x−a)/(b−x)) , linearize then logit
+        X[mask]=-10 #keep padding
 
     elif method=="log" and input_format=="relvec":
         X[...,0]=-np.log(X[...,0]) #-log(x)
@@ -816,9 +820,9 @@ def undo_preprocess(X,input_format,method="log"):
 
     elif method=="logit":
         if input_format=="ktdr":
-            mask = X[...,-1] < 0
+            mask = X[...,-1] < -9.999
         else:
-            mask = X[...,0] < 0
+            mask = X[...,0] < -9.999
         min_max=preprocess_min_max(input_format)
         for ii in range(X_new.shape[-1]):
             X_new[...,ii]=(min_max[ii][1]-min_max[ii][0])*(1./(1.+np.exp(-X[...,ii]))) + min_max[ii][0] #a + (b−a)·sigmoid(x), logistic then linearize

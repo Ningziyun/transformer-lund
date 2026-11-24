@@ -21,10 +21,10 @@ def build_unbinned_model(args_or_dict, input_shape, cond_shape):
 
     pad_value=-1
     if input_format=="4vec":
-        if preprocess=="standardize" or preprocess=="log" or preprocess=="logstd":
+        if preprocess=="standardize" or preprocess=="log" or preprocess=="logstd" or preprocess=="logit":
             pad_value=-10
     elif input_format=="relvec":
-        if preprocess=="standardize" or preprocess=="logstd":
+        if preprocess=="standardize" or preprocess=="logstd" or preprocess=="logit":
             pad_value=-10
 
     if "MDN" in architecture:
@@ -199,6 +199,6 @@ def parse_input():
 
     #NOTE preprocessing is applied in the lunddata script now
     if args.input_format=="4vec" or args.input_format=="relvec":
-        args.preprocess="logstd"
+        args.preprocess="logit"
 
     return args

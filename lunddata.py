@@ -287,10 +287,10 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
 
           #Preprocess
           if preprocess:
-              constituents=helpers.preprocess(constituents,"4vec","logstd")
+              constituents=helpers.preprocess(constituents,"4vec","logit")
               #helpers.preprocess(ljp,"ktdr","logstd")
               tmp=np.concatenate([const_ptfrac[:,:,None],const_deta[:,:,None],const_dphi[:,:,None]],axis=2)
-              tmp=helpers.preprocess(tmp,"relvec","logstd")
+              tmp=helpers.preprocess(tmp,"relvec","logit")
               const_ptfrac=tmp[...,0]
               const_deta=tmp[...,1]
               const_dphi=tmp[...,2]
