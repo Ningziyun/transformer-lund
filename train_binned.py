@@ -54,12 +54,17 @@ def train(model,train_loader,args):
       #backprob
       loss_per_sample.backward()
 
-      #safety check
-      if args.grad_clip is not None and args.grad_clip > 0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-      for name, param in model.named_parameters():
-        if param.grad is not None and not torch.isfinite(param.grad).all():
-          raise NonFiniteLossError( f"Non-finite gradient at batch {batch} in parameter {name}")
+      # Safety to skip places with exploding gradient
+      grad_clip = args.grad_clip if (args.grad_clip and args.grad_clip > 0) else float("inf")
+      grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+      if not torch.isfinite(grad_norm):
+        consecutive_skips += 1
+        optimizer.zero_grad(set_to_none=True)   # Adam state untouched
+        print(f"WARNING: non-finite grad norm at batch {batch}, skipping batch, {consecutive_skips} in a row)", flush=True)
+        if consecutive_skips >= 10:
+          raise NonFiniteLossError(f"{consecutive_skips} consecutive non-finite gradients")
+        continue
+      consecutive_skips = 0
 
       #backprob
       optimizer.step()
@@ -267,6 +272,7 @@ if __name__ == "__main__":
     results["train_losses"]=training_info["train_losses"]
     results["test_losses"]=training_info["test_losses"]
     results["lr_history"]=training_info["lr_history"]
+    results["early_stopped"]=training_info["patience_counter"]>=args.patience
 
     #Make validation plots against the ORIGINAL validation file, same as for the other architectures
     print(f"Loading original-format validation set {args.val_file}", flush=True)
