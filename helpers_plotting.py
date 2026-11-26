@@ -19,6 +19,7 @@ import torch
 
 import helpers
 import helpers_lundtree
+import helpers_classifier
 
 # ---------------------------------------------------------------------
 # Support functions
@@ -381,7 +382,7 @@ PROJECTION_LABELS = {
     "relvec": [r"$p_T$ fraction", r"$\Delta\eta$", r"$\Delta\phi$"],
 }
 
-def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None, results=None):
+def projection_plot(args, inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None, results=None):
 
     #Make ouput directory if needed
     if not os.path.exists(out_dir):
@@ -422,12 +423,15 @@ def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="
     for ii, m in enumerate(metrics): print(f"{name} feature {ii}", " ".join(f"{key} {value:.4g}" for key, value in m.items()))
     if results is not None and metrics: results[name+"_metrics"]=metrics
 
+    #Classifier two-sample test on the full Ndim rows, if requested
+    if args is not None and getattr(args, "c2st", False) and Nin>1: helpers_classifier.c2st(inputs, args, results, labels=labels, out_dir=out_dir, name=name)
+
     fig.savefig(os.path.join(out_dir,name+".png"))
     fig.savefig(os.path.join(out_dir,name+".pdf"))
     plt.close(fig)
     print(f"Plotting projections to {out_dir}/{name}.pdf")
 
-def lundtree_projection_plot(inputs, labels=["original","generated","predicted"], out_dir="./Plots/", name="projection", unavailable_notes=None):
+def lundtree_projection_plot(args, inputs, labels=["original","generated","predicted"], out_dir="./Plots/", name="projection", unavailable_notes=None, results=None):
     """
     Projections of flat physical lund-tree tokens [Ntokens, Nfeat+1]. Each feature is histogrammed over splitting nodes only
     (leaves and padding carry placeholder values), and a separate panel compares the fraction of split, leaf and padding tokens.
@@ -468,6 +472,9 @@ def lundtree_projection_plot(inputs, labels=["original","generated","predicted"]
     if unavailable_notes:
         note_text = "Unavailable:\n" + "\n".join(f"{label}: {reason}" for label, reason in unavailable_notes)
         fig.text(0.98, 0.5, note_text, ha="right", va="center", fontsize=8)
+
+    #Classifier two-sample test on the full token rows (features and split flag), if requested
+    if args is not None and getattr(args, "c2st", False) and len(inputs)>1: helpers_classifier.c2st(inputs, args, results, labels=labels, out_dir=out_dir, name=name)
 
     fig.savefig(os.path.join(out_dir,name+".png"))
     fig.savefig(os.path.join(out_dir,name+".pdf"))
@@ -1125,10 +1132,10 @@ def validate_unbinned_models(models, test_loader, args, results=None, labels=Non
 
   #Keep the samples, so the plots can be remade with validate_unbinned.py --from-samples without regenerating
   if not args.validation_samples: args.validation_samples="validation_samples.npz"
-  save_validation_samples(os.path.join(args.plot_dir, args.validation_samples), original, generated, jet_list, labels, unavailable_reasons, args)
-  plot_validation_samples(original, generated, jet_list, args, labels, unavailable_reasons, results)
+  save_validation_samples(args, os.path.join(args.plot_dir, args.validation_samples), original, generated, jet_list, labels, unavailable_reasons)
+  plot_validation_samples(args, original, generated, jet_list, labels, unavailable_reasons, results)
 
-def save_validation_samples(path, original, generated, jet_list, labels, unavailable_reasons, args=None):
+def save_validation_samples(args, path, original, generated, jet_list, labels, unavailable_reasons):
   """Store the validation inputs, generated samples and run arguments of validate_unbinned_models in a compressed .npz file."""
   os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
   arrays = {"original": original.numpy(), 
@@ -1174,7 +1181,7 @@ def lundtree_validation_plots(plot_inputs, jet_list, args, labels, results=None)
 
   return [summary["primary"] for summary in summaries]
 
-def plot_validation_samples(original, generated, jet_list, args, labels, unavailable_reasons, results=None, overwrite_metadata=False):
+def plot_validation_samples(args, original, generated, jet_list, labels, unavailable_reasons, results=None, overwrite_metadata=False):
   """Make all validation plots from the original and generated samples, see validate_unbinned_models."""
   with torch.inference_mode():
     active_labels = [labels[0]]
@@ -1205,6 +1212,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
     if args.preprocess:
       #make plot of original regression
       projection_plot(
+        args,
         flat_plot_inputs,
         labels=active_labels,
         out_dir=args.plot_dir,
@@ -1236,14 +1244,17 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
     # ---------------------------------------------------------------------
     if args.input_format=="lundtree":
       lundtree_projection_plot(
+          args,
           flat_plot_inputs,
           labels=active_labels,
           out_dir=args.plot_dir,
           name="projection",
           unavailable_notes=unavailable_notes,
+          results=results,
       )
     else:
       projection_plot(
+          args,
           flat_plot_inputs,
           labels=active_labels,
           out_dir=args.plot_dir,
@@ -1264,6 +1275,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
       flat_plot_inputs = [p.reshape(-1,p.shape[-1]) for p in plot_inputs]
 
       projection_plot(
+        args,
         flat_plot_inputs,
         labels=active_labels,
         out_dir=args.plot_dir,
@@ -1316,6 +1328,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
 
         #remake the projection plot
         projection_plot(
+            args,
             lund_inputs,
             labels=active_labels,
             out_dir=args.plot_dir,

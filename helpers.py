@@ -1298,3 +1298,7 @@ def common_training_args(parser):
     parser.add_argument("--hist1d-bins", type=int, default=30, help="Number of bins for 1D histograms",)
     parser.add_argument("--hist-ratio-min-count", type=int, default=5, help="Mask 2D relative-difference bins with fewer original entries than this",)
     parser.add_argument("--hist-ratio-vmax", type=float, default=1.0, help="Symmetric color limit for 2D fractional relative-difference plots",)
+    parser.add_argument("--c2st", action="store_false", default=True, help="Run a classifier two-sample test on the inputs of each projection plot")
+    parser.add_argument("--c2st-retrain", action="store_true", default=False, help="Retrain the C2ST classifiers even if saved ones exist in the plot-dir")
+    parser.add_argument("--c2st-epochs", type=int, default=20, help="Maximum C2ST classifier epochs (early stopping on the validation loss)")
+    parser.add_argument("--c2st-max-samples", type=int, default=-1, help="Maximum rows per sample used by the C2ST (padding rows included)")
