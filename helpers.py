@@ -1,4 +1,4 @@
-import os,sys
+import os,sys,shutil
 import re
 import numpy as np
 import math
@@ -1199,6 +1199,24 @@ def load_torchpickle(model_path, map_location="cpu"):
 # ---------------------------------------------------------------------
 def append_result_metadata(args, results):
     txt_path = os.path.join(args.log_dir, "arguments.txt")
+    with open(txt_path, "a") as f:
+        f.write("\n")
+        for k, v in results.items():
+            f.write(f"{k:20s} {v}\n")
+
+def update_result_metadata(args, results):
+    txt_path = os.path.join(args.log_dir, "arguments.txt")
+    tmp_path = os.path.join(args.log_dir, "arguments.tmp.txt")
+
+    #First "delete" the old results
+    with open(txt_path, 'r') as f_in:
+        with open(tmp_path, 'w') as f_out:
+            for line in f_in:
+                if len([key for key in results if key in line])==0:
+                    f_out.write(line) 
+    shutil.move(tmp_path, txt_path)
+
+    #then update
     with open(txt_path, "a") as f:
         f.write("\n")
         for k, v in results.items():

@@ -183,7 +183,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0,help="")
 
     parser.add_argument("--out-dir", default="tokenizer", help="directory to write tokenizers, plots, metrics.json (default <out>_diag)")
-    parser.add_argument("--output", default="tokenizer/tokenizer.pt")
+    parser.add_argument("--output", default="tokenizer.pt")
 
     parser.add_argument("--codebook-size", type=int, default=512)
     parser.add_argument("--levels", type=int, default=2, help="residual VQ depth = tokens per constituent")

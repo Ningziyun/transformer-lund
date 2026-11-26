@@ -168,6 +168,56 @@ def _symmetric_limit(values, fallback=1.0):
     vmax = max(vmax, np.max(merged) if vmax == 0 else vmax)
     return vmax if vmax > 0 else fallback
 
+def hist_metrics(counts_ref, counts_comp, sumw2_ref=None, sumw2_comp=None, normalize=True):
+    '''
+    Compatibility metrics of a comparison histogram to a reference histogram with the same binning.
+    chi2 is the weighted-weighted two-histogram test (Gagunashvili, ROOT TH1::Chi2Test "WW"), with the per-bin variance given by the sum of squared weights (sumw2, defaults to the counts for unweighted histograms).
+    With normalize the shapes are compared (ndof = Nbins used - 1), otherwise the absolute contents (ndof = Nbins used).
+    Bins with zero variance in both histograms are skipped.
+    JSD (Jensen-Shannon divergence, log base 2), hellinger and TV (total variation) compare the normalized histograms, all in [0,1].
+    '''
+    w1 = np.asarray(counts_ref, dtype=float).ravel()
+    w2 = np.asarray(counts_comp, dtype=float).ravel()
+    s1 = w1 if sumw2_ref is None else np.asarray(sumw2_ref, dtype=float).ravel()
+    s2 = w2 if sumw2_comp is None else np.asarray(sumw2_comp, dtype=float).ravel()
+    W1, W2 = w1.sum(), w2.sum()
+    metrics = {"chi2": np.nan, "ndof": 0, "chi2_dof": np.nan, "JSD": np.nan, "hellinger": np.nan, "TV": np.nan}
+    if W1 <= 0 or W2 <= 0:
+        return metrics
+
+    #Weighted chi2, (W2*w1 - W1*w2)^2 / (W2^2*s1 + W1^2*s2) written per normalized bin
+    if normalize:
+        num = (w1/W1 - w2/W2)**2
+        var = s1/W1**2 + s2/W2**2
+    else:
+        num = (w1 - w2)**2
+        var = s1 + s2
+    used = var > 0
+    ndof = int(used.sum()) - (1 if normalize else 0)
+    chi2 = float(np.sum(num[used] / var[used]))
+
+    #Distances between the normalized histograms, empty bins are safe here
+    p, q = w1/W1, w2/W2
+    m = 0.5*(p + q)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        kl_pm = np.sum(np.where(p > 0, p*np.log2(p/m), 0.0))
+        kl_qm = np.sum(np.where(q > 0, q*np.log2(q/m), 0.0))
+
+    metrics["chi2"] = chi2
+    metrics["ndof"] = ndof
+    metrics["chi2_dof"] = chi2/ndof if ndof > 0 else np.nan
+    metrics["JSD"] = float(0.5*(kl_pm + kl_qm))
+    metrics["hellinger"] = float(np.sqrt(max(0.0, 1.0 - np.sum(np.sqrt(p*q)))))
+    metrics["TV"] = float(0.5*np.sum(np.abs(p - q)))
+    return metrics
+
+def store_hist_metrics(results, prefix, metrics):
+    '''Store the hist_metrics of one comparison as results[prefix_chi2_dof], results[prefix_JSD], etc. and print them'''
+    print(prefix, " ".join(f"{key} {value:.4g}" for key, value in metrics.items()))
+    if results is None: return
+    for key in ["chi2_dof", "JSD", "hellinger", "TV"]:
+        results[f"{prefix}_{key}"] = metrics[key]
+
 def fix_badjets(args, plot_inputs, results=None):
     #Check for bad values:
     for ii, jets in enumerate(plot_inputs[1:]):
@@ -254,6 +304,8 @@ def hist_with_ratio(ax, rax, data_list, labels, linestyles, bin_range, xlabel, b
     rax.yaxis.set_major_locator(ticker.MultipleLocator(0.5))
     rax.yaxis.set_minor_locator(ticker.AutoMinorLocator())
 
+    return counts, edges
+
 # ---------------------------------------------------------------------
 # Loss learning rate plots
 # ---------------------------------------------------------------------
@@ -329,7 +381,7 @@ PROJECTION_LABELS = {
     "relvec": [r"$p_T$ fraction", r"$\Delta\eta$", r"$\Delta\phi$"],
 }
 
-def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None):
+def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None, results=None):
 
     #Make ouput directory if needed
     if not os.path.exists(out_dir):
@@ -350,9 +402,12 @@ def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="
     #make plot, one row per feature
     fig, axs = plt.subplots(Ndim,1,figsize=(8.0,max(8.0,2.4*Ndim)),constrained_layout=True)
     if Ndim==1: axs=[axs]
+    metrics=[]
     for ii in range(Ndim):
+        counts=[]
         for jj in range(Nin):
-            axs[ii].hist(inputs[jj][:,ii],bins=20,range=[mins[ii],maxs[ii]],histtype="step",density=False,linestyle=linestyles[jj],label=labels[jj])
+            counts.append(axs[ii].hist(inputs[jj][:,ii],bins=20,range=[mins[ii],maxs[ii]],histtype="step",density=False,linestyle=linestyles[jj],label=labels[jj])[0])
+        if Nin>1: metrics.append(hist_metrics(counts[0], counts[1]))
         if ii==0: axs[0].legend()
         axs[ii].set_yscale("log")
         axs[ii].set_xlabel(feature_labels[ii] if feature_labels is not None and ii < len(feature_labels) else f"feature {ii}")
@@ -362,6 +417,10 @@ def projection_plot(inputs,labels=["original","generated","predicted"],out_dir="
     if unavailable_notes:
         note_text = "Unavailable:\n" + "\n".join(f"{label}: {reason}" for label, reason in unavailable_notes)
         fig.text(0.98, 0.5, note_text, ha="right", va="center", fontsize=8)
+
+    #Save the metrics of each marginal, list over features of dicts {chi2_dof, JSD, hellinger, TV, ...}
+    for ii, m in enumerate(metrics): print(f"{name} feature {ii}", " ".join(f"{key} {value:.4g}" for key, value in m.items()))
+    if results is not None and metrics: results[name+"_metrics"]=metrics
 
     fig.savefig(os.path.join(out_dir,name+".png"))
     fig.savefig(os.path.join(out_dir,name+".pdf"))
@@ -619,9 +678,8 @@ def lund_plot_ratio(
         fig.text(0.08, 0.025, _wrapped_note(note_lines, width=150), ha="left", va="bottom", fontsize=8,)
 
     #Save some metrics
-    if results: results["lund_chi2_dof"]=np.divide((comparison_counts-reference_counts)**2, reference_counts, out=None, where= reference_counts>0).sum()/reference_counts.size
+    store_hist_metrics(results, "lund", hist_metrics(reference_counts, comparison_counts)) #unweighted counts, sumw2 = counts
     if results: results["lund_mean_diff"]=(ratio_map[~np.isnan(ratio_map)]**2).mean()
-    print("lund_chi2_dof",np.divide((comparison_counts-reference_counts)**2, reference_counts, out=None, where= reference_counts>0).sum()/reference_counts.size)
     print("lund_mean_diff",(ratio_map[~np.isnan(ratio_map)]**2).mean())
 
     #save
@@ -643,9 +701,11 @@ def EEC_plot(plot_inputs, results=None, labels=["original","generated","predicte
 
     eps=1e-12
     EEC=[]
+    EEC_w2=[]
     for ii,jets in enumerate(plot_inputs):
         #The pair arrays are [Njet, Nconst, Nconst], so accumulate the histograms over chunks of jets to bound memory
         hists={name: np.zeros(len(edges)-1) for name, edges in binnings.items()}
+        hist_w2=np.zeros(len(binnings["EEC"])-1) #sum of squared weights for the chi2
         triangle_mask = np.triu(np.ones((jets.shape[1], jets.shape[1]), dtype=bool),k=1)
         for start in range(0, len(jets), chunk_size):
             chunk = jets[start:start+chunk_size]
@@ -673,14 +733,15 @@ def EEC_plot(plot_inputs, results=None, labels=["original","generated","predicte
 
             for name, edges in binnings.items():
                 hists[name] += np.histogram(DR, bins=edges, weights=e_weights)[0]
+            hist_w2 += np.histogram(DR, bins=binnings["EEC"], weights=e_weights**2)[0]
 
         hists["EEC_logx"] = hists["EEC_logx"] / np.diff(binnings["EEC_logx"])
         for name, edges in binnings.items():
             figs[name][1].stairs(hists[name], edges, linestyle=linestyles[ii], label=labels[ii], color=f"C{ii}")
         EEC.append(hists["EEC"])
+        EEC_w2.append(hist_w2)
 
-    if results: results["EEC_chi2_dof"]=np.divide((EEC[1]-EEC[0])**2, EEC[0], out=None, where= EEC[0]>0).sum()/len(EEC)
-    print("EEC_chi2_dof",np.divide((EEC[1]-EEC[0])**2, EEC[0], out=None, where= EEC[0]>0).sum()/len(EEC))
+    store_hist_metrics(results, "EEC", hist_metrics(EEC[0], EEC[1], EEC_w2[0], EEC_w2[1]))
 
     for name, (fig, ax) in figs.items():
         ax.set_xlabel("R")
@@ -709,8 +770,10 @@ def E3C_plot(plot_inputs, results=None, labels=["original","generated","predicte
 
     eps=1e-12
     E3C={name: [] for name in binnings}
+    E3C_w2=[]
     for ii,jets in enumerate(plot_inputs):
         hists={name: np.zeros(len(edges)-1) for name, edges in binnings.items()}
+        hist_w2=np.zeros(len(binnings["E3C"])-1) #sum of squared weights for the chi2
 
         #Move the valid constituents to the front of each jet and order the jets by multiplicity
         valid = (jets[..., 0] > -1) & np.all(np.isfinite(jets), axis=-1) & (np.max(np.abs(jets), axis=-1) < 1e6)
@@ -757,16 +820,17 @@ def E3C_plot(plot_inputs, results=None, labels=["original","generated","predicte
 
             for name, edges in binnings.items():
                 hists[name] += np.histogram(RL[mask], bins=edges, weights=weights[mask])[0]
+            hist_w2 += np.histogram(RL[mask], bins=binnings["E3C"], weights=weights[mask]**2)[0]
 
         hists["E3C_logx"] /= np.diff(binnings["E3C_logx"])
         for name, edges in binnings.items():
             figs[name][1].stairs(hists[name], edges, linestyle=linestyles[ii], label=labels[ii], color=f"C{ii}")
             E3C[name].append(hists[name])
+        E3C_w2.append(hist_w2)
 
     peaks = {name: max(float(np.max(h)) for h in hs) for name, hs in E3C.items()}
     E3C = E3C["E3C"]
-    if results: results["E3C_chi2_dof"]=np.divide((E3C[1]-E3C[0])**2, E3C[0], out=None, where= E3C[0]>0).sum()/len(E3C)
-    print("E3C_chi2_dof",np.divide((E3C[1]-E3C[0])**2, E3C[0], out=None, where= E3C[0]>0).sum()/len(E3C))
+    store_hist_metrics(results, "E3C", hist_metrics(E3C[0], E3C[1], E3C_w2[0], E3C_w2[1]))
 
     for name, (fig, ax) in figs.items():
         ax.set_xlabel(r"$R_L$")
@@ -892,10 +956,17 @@ def highlevel_plot(plot_inputs, results=None, labels=["original","generated","pr
             maxs[ii]=max(maxs[ii],np.max(plots[ii][jj]))
 
     #Plot stuff
+    names = ["jet_pt", "jet_mass", "jet_eta", "const_dphi", "const_deta", "const_dR", "multiplicity", "tau21", "tau32", "d2", "msd", "log_m2_pt2"]
+    metrics = {}
     for ip, xlabel in zip(range(0,Nplots), [r"$p_{T}$", r"$m$",r"$\eta$",r"$\Delta\phi$",r"$\Delta\eta$",r"$\Delta R(Constituent, jet-axis)$","Multiplicity",r"$\tau_{21}$", r"$\tau_{32}$", r"$D_2^{(\beta=1)}$", r"$m_{SD}$", r"$log(m^2/p_{T}^2)$"]):
         #Integer multiplicity gets one bin per value, equal-width bins would alternately catch one and two values
         bins = np.arange(mins[ip]-0.5, maxs[ip]+1.5) if xlabel=="Multiplicity" else 20
-        hist_with_ratio(axs_list[ip], rax_list[ip], plots[ip], labels, linestyles, (mins[ip], maxs[ip]), xlabel, bins=bins)
+        counts, _ = hist_with_ratio(axs_list[ip], rax_list[ip], plots[ip], labels, linestyles, (mins[ip], maxs[ip]), xlabel, bins=bins)
+        metrics[names[ip]] = hist_metrics(counts[0], counts[1])
+
+    #Save the metrics of each observable, dict over observables of dicts {chi2_dof, JSD, hellinger, TV, ...}
+    for key, m in metrics.items(): print(f"highlevel {key}", " ".join(f"{k} {v:.4g}" for k, v in m.items()))
+    if results is not None: results["highlevel_metrics"]=metrics
 
     name = "highlevel"
     fig.tight_layout()
@@ -1103,7 +1174,7 @@ def lundtree_validation_plots(plot_inputs, jet_list, args, labels, results=None)
 
   return [summary["primary"] for summary in summaries]
 
-def plot_validation_samples(original, generated, jet_list, args, labels, unavailable_reasons, results=None):
+def plot_validation_samples(original, generated, jet_list, args, labels, unavailable_reasons, results=None, overwrite_metadata=False):
   """Make all validation plots from the original and generated samples, see validate_unbinned_models."""
   with torch.inference_mode():
     active_labels = [labels[0]]
@@ -1113,6 +1184,8 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
     #Save some dim info
     Njet=original.shape[0]
     Nconst=original.shape[1]
+
+    if overwrite_metadata: results={}
 
     #Make flat lists for plots, now is of dimension [N plot, Njet*Nconst , N features]
     original_np = original.numpy() #numpy shares memory but can delete original if want
@@ -1138,6 +1211,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
         name="projection_preprocess",
         feature_labels=[f"{label} (preprocessed)" for label in PROJECTION_LABELS.get(args.input_format, [])],
         unavailable_notes=unavailable_notes,
+        results=results,
       )
 
       #Clear memory and remake
@@ -1176,6 +1250,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
           name="projection",
           feature_labels=PROJECTION_LABELS.get(args.input_format),
           unavailable_notes=unavailable_notes,
+          results=results,
       )
 
     if args.input_format=="relvec":
@@ -1195,6 +1270,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
         name="projection_4vec",
         feature_labels=PROJECTION_LABELS["4vec"],
         unavailable_notes=unavailable_notes,
+        results=results,
       )
 
     if args.input_format=="4vec" or args.input_format=="relvec":
@@ -1246,6 +1322,7 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
             name="projection_lund",
             feature_labels=PROJECTION_LABELS["ktdr"],
             unavailable_notes=unavailable_notes,
+            results=results,
         )
 
       #Clear up more memory
@@ -1278,3 +1355,6 @@ def plot_validation_samples(original, generated, jet_list, args, labels, unavail
         min_reference_count=args.hist_ratio_min_count,
         max_abs_diff=args.hist_ratio_vmax,
     )
+
+    if overwrite_metadata:
+        helpers.update_result_metadata(args, results)

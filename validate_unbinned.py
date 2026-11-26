@@ -22,7 +22,7 @@ if __name__ == "__main__":
         if "plot_dir" not in ignore_list:
             args.plot_dir = os.path.dirname(os.path.abspath(args.validation_samples))
 
-        plot_validation_samples(args=args, **samples)
+        plot_validation_samples(args=args, **samples, overwrite_metadata=True)
         print("Done")
 
     #Otherwise re-run everything
@@ -80,7 +80,7 @@ if __name__ == "__main__":
         '''
 
         #Make validation plots
-        validate_unbinned_models( [model], test_loader, args, labels=["original", "generated"])
+        validate_unbinned_models([model], test_loader, args, labels=["original", "generated"])
 
         #Remake loss plots
         training_info={

@@ -314,11 +314,11 @@ if __name__ == "__main__":
     results["early_stopped"]=training_info["patience_counter"]>=args.patience
 
     #Make validation plots, may need to load-in more validation samples if requested
-    if args.max_jets>args.validation_size:
-        val_loader=test_loader
-    else:
+    if args.max_jets is not None and args.max_jets<args.validation_size:
         val_args=dict(max_jets=args.validation_size,**args)
         val_loader=helpers.get_loader(args.test_file, val_args, False)
+    else:
+        val_loader=test_loader
     if training_info["stopped_nonfinite"]:
       print("Training stopped on a non-finite value; final generated validation plots will be marked unavailable.", flush=True)
       helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["original", "generated"], unavailable_model_reasons=["training stopped on nan/inf loss or parameters"],)
