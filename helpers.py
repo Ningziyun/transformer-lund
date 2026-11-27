@@ -62,6 +62,26 @@ def make_lundplane(input_vec, pad_length=20):
 # ---------------------------------------------------------------------
 # Make the full lund-tree
 # ---------------------------------------------------------------------
+def make_physical_lundtree(input_vec, Nconst_max=100):
+  '''
+  Physical full Lund tree of the leading anti-kt jet, reclustered with C/A, see helpers_lundtree for the conventions.
+  Input is [Nevents, Nconstituents, 4-vecs] like make_lundplane, only the first Nconst_max constituents are used.
+  NOTE: ljpHelpers.constituents_to_lund_tree sets E=|p|, so padding must be zero (as in lunddata.py), not -1.
+  Returns the split features [Nevents, 2*Nconst_max-1, len(helpers_lundtree.SPLIT_FEATURE_NAMES)], the split flags
+  [Nevents, 2*Nconst_max-1] padded with -1, and the [Nevents, 4] jet [E, px, py, pz] each tree belongs to (zeros without a jet).
+  '''
+
+  #Physical node features and split flags, padded out to the largest possible tree
+  Nnodes = 2*Nconst_max-1
+  features = np.zeros([input_vec.shape[0], Nnodes, len(helpers_lundtree.SPLIT_FEATURE_NAMES)], dtype=np.float32)
+  splits = np.full([input_vec.shape[0], Nnodes], -1, dtype=np.int8)
+  jets = np.zeros([input_vec.shape[0], 4])
+  for ii in range(input_vec.shape[0]):
+    nodes, jets[ii] = ljpHelpers.constituents_to_lund_tree(input_vec[ii][:Nconst_max], return_jet=True)
+    features[ii, :len(nodes)] = [node[0] for node in nodes]
+    splits[ii, :len(nodes)] = [int(node[1]) for node in nodes]
+  return features, splits, jets
+
 def make_lundtree(input_vec, Nconst_max=100):
   '''
   Full Lund tree of the leading anti-kt jet, reclustered with C/A, see helpers_lundtree for the conventions.
@@ -69,21 +89,33 @@ def make_lundtree(input_vec, Nconst_max=100):
   Returns the model tokens [Nevents, 2*Nconst_max-1, len(helpers_lundtree.TOKEN_NAMES)] padded with -1, and the
   [Nevents, 4] jet [E, px, py, pz] the tree belongs to (its pt/eta/phi is the conditioning used for reconstruction).
   '''
-
-  #Physical node features and split flags, padded out to the largest possible tree
-  Nnodes = 2*Nconst_max-1
-  features = np.zeros([input_vec.shape[0], Nnodes, len(helpers_lundtree.SPLIT_FEATURE_NAMES)], dtype=np.float32)
-  splits = np.full([input_vec.shape[0], Nnodes], -1, dtype=np.int8)
-  for ii in range(input_vec.shape[0]):
-    nodes = ljpHelpers.constituents_to_lund_tree(input_vec[ii][:Nconst_max])
-    features[ii, :len(nodes)] = [node[0] for node in nodes]
-    splits[ii, :len(nodes)] = [int(node[1]) for node in nodes]
+  features, splits, _ = make_physical_lundtree(input_vec, Nconst_max)
 
   #Encode into the model space and add the context of the next node, both need a walk over each tree
   prepocessed, context = helpers_lundtree.preprocess_trees(features, splits)
   tokens = np.concatenate([prepocessed, context, splits[..., None]], axis=-1).astype(np.float32)
   tokens[splits == -1] = -1 #pad
   return tokens
+
+def make_lund_graphs(input_vec, Nconst_max=None):
+  '''
+  Lund graphs of [Nevents, Nconstituents, 4-vecs] jets (e.g. the 4vec/relvec validation jets) from their full Lund tree,
+  see helpers_lundtree.lund_graphs. The primary plane is the hard-branch subset of the full tree, identical to
+  make_lundplane (without its truncation to the first pad_length emissions), so the tree is only clustered once.
+  Returns the [Nevents] graphs and the [M, 2] [log(kt), log(1/delta_R)] points of the primary and full Lund plane.
+  '''
+  Nconst_max = input_vec.shape[1] if Nconst_max is None else Nconst_max
+
+  #Zero the padding (-1) and non-finite constituents, constituents_to_lund_tree drops E=|p|=0 rows
+  jets = np.asarray(input_vec[:, :Nconst_max], dtype=np.float64)
+  valid = (jets[..., 0] > 0) & np.all(np.isfinite(jets), axis=-1)
+  jets = np.where(valid[..., None], jets, 0.0)
+
+  #Physical [features..., split] tokens, walked from the pT of the anti-kt jet each tree belongs to
+  features, splits, tree_jets = make_physical_lundtree(jets, Nconst_max)
+  tokens = np.concatenate([features, splits[..., None]], axis=-1)
+  root_pt = np.hypot(tree_jets[:, 1], tree_jets[:, 2])
+  return helpers_lundtree.lund_graphs(tokens, root_pt)
 
 # ---------------------------------------------------------------------
 # Converters between representations
@@ -1247,7 +1279,7 @@ def common_training_args(parser):
     # data / io
     parser.add_argument("--input-format", type=str, choices=["ktdr","4vec","relvec","lundtree"], default="relvec", help="What format of inputs we are using")
     parser.add_argument("--num-constituents", type=int, default=20, help="Number of constituents")
-    parser.add_argument("--preprocess", type=str, default=None, choices=["log","linear","standardize","logstd","shiftpad"], help="Preprocess the output (default: None")
+    parser.add_argument("--preprocess", type=str, default=None, choices=["log","linear","standardize","logstd","logit","shiftpad"], help="Preprocess the output (default: None")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",help="")
 
     parser.add_argument("--batch-size", type=int, default=256, help="Batch size")

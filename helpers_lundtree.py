@@ -322,6 +322,57 @@ def tokens_to_constituents(tokens, n_constituents, root_kinematics, pad_value=-1
 # ---------------------------------------------------------------------
 # Summaries for the plots
 # ---------------------------------------------------------------------
+def lund_graph(tokens, root_pt=1.0):
+    '''
+    Lund graph of one physical [Nnodes, F+1] token sequence: one node per split at [log(kt), log(1/delta_R)], connected to
+    its parent split. All nodes are the full Lund plane, the primary=True nodes (the hard branch) the primary Lund plane.
+    Returns a dict of
+      points       [M, 2] [log(kt), log(1/delta_R)] of every split, in preorder (the root first)
+      parent       [M] index of the parent split, -1 for the root
+      depth        [M] depth of each split in the tree, the root at 0
+      primary      [M] whether the split lies on the primary Lund plane
+      z            [M] momentum fraction of the soft branch of each split
+      leaf_depth   [Nleaves] depth of each leaf (constituent), None for graphs without the full tree (see lund_chain_graph)
+    '''
+    points, parent, depth, primary, z, leaf_depth = [], [], [], [], [], []
+    stack = [-1]  #parent split of the open child slots, mirrors the TreeWalker stack
+    for _, node, split in walk_tree(tokens, root_pt, prepocessed=False):
+        parent_index = stack.pop()
+        if split is None:
+            leaf_depth.append(node.depth)
+            continue
+        kt = split.z * node.pt * pt_sharing(*split) * np.sin(split.delta_r)
+        points.append((np.log(kt), -np.log(split.delta_r)))
+        parent.append(parent_index)
+        depth.append(node.depth)
+        primary.append(node.primary)
+        z.append(split.z)
+        stack += [len(points) - 1, len(points) - 1]  #both children hang off this split
+    return {"points": np.array(points, dtype=np.float64).reshape(-1, 2), "parent": np.array(parent, dtype=int), "depth": np.array(depth, dtype=int),
+            "primary": np.array(primary, dtype=bool), "z": np.array(z, dtype=np.float64), "leaf_depth": np.array(leaf_depth, dtype=int)}
+
+def lund_chain_graph(points):
+    '''
+    Primary-only Lund graph (same dict as lund_graph) of one jet's [Nemissions, 2] [log(kt), log(1/delta_R)] points, as in the
+    ktdr input format: a chain in declustering order. Padding (-1, -1) and non-finite rows are dropped, z is unknown (NaN)
+    and leaf_depth is None.
+    '''
+    points = np.asarray(points, dtype=np.float64)
+    points = points[~np.all(np.isclose(points, -1), axis=-1) & np.all(np.isfinite(points), axis=-1)].reshape(-1, 2)
+    n = len(points)
+    return {"points": points, "parent": np.arange(n) - 1, "depth": np.arange(n), "primary": np.ones(n, dtype=bool), "z": np.full(n, np.nan), "leaf_depth": None}
+
+def lund_graphs(tokens, root_pt):
+    '''
+    Lund graphs of physical [N, Nnodes, F+1] tokens with the [N] jet pTs, in one walk over each tree. The primary plane is
+    the hard-branch subset of the full tree, so both planes come from the same graphs. Returns the [N] graphs (see
+    lund_graph) and the [M, 2] [log(kt), log(1/delta_R)] points of the primary and of the full Lund plane.
+    '''
+    graphs = [lund_graph(row, jet_pt) for row, jet_pt in zip(tokens, np.asarray(root_pt, dtype=np.float64))]
+    primary = np.concatenate([g["points"][g["primary"]] for g in graphs] + [np.zeros((0, 2))])
+    full = np.concatenate([g["points"] for g in graphs] + [np.zeros((0, 2))])
+    return graphs, primary, full
+
 def lund_plane_points(tokens, root_pt):
     '''Return [log(kt), log(1/delta_R)] of every split on the primary Lund plane, from physical tokens and the [N] jet pTs'''
     points = []
@@ -332,22 +383,52 @@ def lund_plane_points(tokens, root_pt):
                 points.append((np.log(kt), -np.log(split.delta_r)))
     return np.array(points).reshape(-1, 2)
 
+def graph_topology(graph):
+    '''
+    Topology of one Lund graph. Per jet: the number of splits, primary splits and secondary planes (non-primary splits
+    hanging off the primary plane), the maximum split depth, the mean leaf depth (tree imbalance, C/A QCD trees are
+    deep along the hard branch) and the primary fraction. Per split: its depth. Per edge (child - parent): the step in
+    log(kt) and log(1/delta_R), negative log(1/delta_R) steps are children wider than their parent (C/A allows up to
+    DELTA_R_RATIO_MAX). Quantities that need the full tree are NaN/empty for chain graphs.
+    '''
+    parent, primary = graph["parent"], graph["primary"]
+    has_parent = parent >= 0
+    edges = graph["points"][has_parent] - graph["points"][parent[has_parent]]
+    full = graph["leaf_depth"] is not None
+    n_splits = len(parent)
+    return {
+        "n_splits": n_splits if full else np.nan,
+        "n_primary": int(primary.sum()),
+        "n_secondary_planes": int(np.sum(~primary & has_parent & primary[np.maximum(parent, 0)])) if full else np.nan,
+        "max_depth": (int(graph["depth"].max()) if n_splits else 0) if full else np.nan,
+        "mean_leaf_depth": float(np.mean(graph["leaf_depth"])) if full and len(graph["leaf_depth"]) else np.nan,
+        "primary_fraction": primary.sum() / n_splits if full and n_splits else np.nan,
+        "split_depth": graph["depth"] if full else np.zeros(0),
+        "edge_dlog_kt": edges[:, 0],
+        "edge_dlog_inv_dR": edges[:, 1],
+    }
+
 def summarize_trees(tokens, root_kinematics, reconstruct=True):
     '''
     Describe physical [N, Nnodes, F+1] tokens of jets with [N, 3] root_kinematics (pt, eta, phi). Returns a dict of
       tokens         the physical tokens
       split          [N, Nnodes] split flags (1 split, 0 leaf, -1 padding)
       features       [N, Nnodes, F] physical split features, NaN for non-splits
-      primary        [M, 2] primary Lund-plane points, see lund_plane_points
+      graphs         [N] Lund graphs of every jet, see lund_graph
+      primary        [M, 2] primary Lund-plane points, see lund_graphs
+      full           [K, 2] full Lund-plane points (every split), see lund_graphs
       constituents   [N, Nnodes//2+1, 4] reconstructed [E, px, py, pz], padded with -1 (with reconstruct)
       failed         the number of jets that could not be reconstructed (with reconstruct)
     '''
     split = tokens[..., -1]
+    graphs, primary, full = lund_graphs(tokens, root_kinematics[:, 0])
     summary = {
         "tokens": tokens,
         "split": split,
         "features": np.where((split == 1)[..., None], tokens[..., :-1], np.nan),
-        "primary": lund_plane_points(tokens, root_kinematics[:, 0]),
+        "graphs": graphs,
+        "primary": primary,
+        "full": full,
     }
     if reconstruct:
         summary["constituents"], summary["failed"] = tokens_to_constituents(tokens, tokens.shape[1] // 2 + 1, root_kinematics)

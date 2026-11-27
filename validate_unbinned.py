@@ -8,6 +8,8 @@ if __name__ == "__main__":
 
     #Load arguments
     args = parse_input()
+    
+    overwrite_metadata=True
 
     #Remake the plots from saved samples, with their run arguments unless given on the command line
     if args.validation_samples and os.path.isfile(args.validation_samples):
@@ -22,7 +24,7 @@ if __name__ == "__main__":
         if "plot_dir" not in ignore_list:
             args.plot_dir = os.path.dirname(os.path.abspath(args.validation_samples))
 
-        plot_validation_samples(args=args, **samples, overwrite_metadata=True)
+        plot_validation_samples(args=args, **samples, overwrite_metadata=overwrite_metadata)
         print("Done")
 
     #Otherwise re-run everything
@@ -79,9 +81,6 @@ if __name__ == "__main__":
             print("max/min sigma2:",torch.max(sigma2).item(),torch.min(sigma2).item())
         '''
 
-        #Make validation plots
-        validate_unbinned_models([model], test_loader, args, labels=["original", "generated"])
-
         #Remake loss plots
         training_info={
             "best_loss":float("inf"),
@@ -95,5 +94,10 @@ if __name__ == "__main__":
         load_checkpoint_losses_lr(args, checkpoint_info, training_info)
         loss_plot(training_info["train_losses"],training_info["test_losses"],out_dir=args.log_dir)
         lr_plot(training_info["lr_history"], out_dir=args.log_dir)
+        if overwrite_metadata:
+            helpers.update_result_metadata(args, training_info)
+
+        #Make validation plots
+        validate_unbinned_models([model], test_loader, args, labels=["original", "generated"],overwrite_metadata=overwrite_metadata)
 
         print("Done")

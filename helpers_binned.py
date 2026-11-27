@@ -175,6 +175,6 @@ def parse_input():
 
     #NOTE preprocessing is applied in the lunddata script now
     if args.input_format=="4vec" or args.input_format=="relvec":
-        args.preprocess="logstd"
+        args.preprocess="logit"
 
     return args
