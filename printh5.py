@@ -87,8 +87,8 @@ if __name__ == "__main__":
   infile=sys.argv[1]
   f = h5py.File(infile, 'r')
 
-  #recursivePrint(f)
-  recursiveDraw(f,100)
+  recursivePrint(f)
+  recursiveDraw(f,1000)
   #deriveFlattening(f,"E")
 
   #Draw seperating via labels, hardcoded right now

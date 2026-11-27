@@ -5,7 +5,6 @@ import sys,os
 #import matplotlib.pyplot as plt
 import argparse
 
-
 def import_results(filename):
     results={"filename":filename}
     with open(filename) as file:
@@ -23,7 +22,6 @@ def import_results(filename):
 
     return results
 
-
 if __name__ == "__main__":
 
     #Read arguments
@@ -38,7 +36,6 @@ if __name__ == "__main__":
     results=[]
     for filename in args.inputs:
         results.append(import_results(filename))
-
 
     #Plot results
     print("\n")
