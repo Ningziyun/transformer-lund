@@ -1573,6 +1573,8 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         hist2d_bins=args.hist2d_bins,
         hist2d_shape=args.hist2d_shape,
         unavailable_notes=unavailable_notes,
+        name="lund_primary",
+        title="Primary Lund Plane Distribution",
     )
 
     lund_plot_ratio(

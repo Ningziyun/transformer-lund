@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os,sys,time
+import contextlib
 
 import helpers 
 import helpers_binned 
@@ -8,6 +9,7 @@ import helpers_plotting
 
 import torch
 import torch.nn.functional as F
+from torch.utils.flop_counter import FlopCounterMode
 
 from torchinfo import summary
 
@@ -28,13 +30,15 @@ def evaluate_loss(model,args,codes,c=None):
   loss = (model.ce_loss(logits, targets)*w).sum()
   return loss, w.sum()
 
-def train(model,train_loader,args):
+def train(model,train_loader,args,training_info):
   model.train() #Set to training mode to caluclate gradients
 
   #Store some values
   best_loss=1e6
   epoch_loss=0.0
   n_samples=0
+  flops=0
+  n_total=0
 
   #Loop batches
   for batch, X in enumerate(train_loader):
@@ -42,17 +46,21 @@ def train(model,train_loader,args):
       #input data
       codes, jet=helpers_binned.format_codes(X, args, device)
 
-      #calculate loss across the batch (summed and also seperate averaged value)
-      optimizer.zero_grad()
-      loss,sum_w =evaluate_loss(model,args, codes, jet)
-      loss_per_sample = loss / sum_w #average the loss across batch (per token)
+      #Count the FLOPs of one real training step (forward+backward), then extrapolate per jet
+      counting = training_info["flop_per_jet"] is None
+      with (FlopCounterMode(display=False) if counting else contextlib.nullcontext()) as counter:
+          #calculate loss across the batch (summed and also seperate averaged value)
+          optimizer.zero_grad()
+          loss,sum_w =evaluate_loss(model,args, codes, jet)
+          loss_per_sample = loss / sum_w #average the loss across batch (per token)
 
-      #safety check
-      if not torch.isfinite(loss_per_sample):
-        raise NonFiniteLossError( f"Non-finite training loss at batch {batch}: {loss_per_sample.item()}")
+          #safety check
+          if not torch.isfinite(loss_per_sample):
+            raise NonFiniteLossError( f"Non-finite training loss at batch {batch}: {loss_per_sample.item()}")
 
-      #backprob
-      loss_per_sample.backward()
+          #backprob
+          loss_per_sample.backward()
+      if counting: training_info["flop_per_jet"] = counter.get_total_flops() / X.shape[0]
 
       # Safety to skip places with exploding gradient
       grad_clip = args.grad_clip if (args.grad_clip and args.grad_clip > 0) else float("inf")
@@ -80,9 +88,14 @@ def train(model,train_loader,args):
       if loss_per_sample.item()<best_loss: best_loss=loss_per_sample.item()
       epoch_loss += loss.item() #Sum across epoch
       n_samples += sum_w.item()
+      flops += training_info["flop_per_jet"] * X.shape[0]
+      n_total += X.shape[0]
+
       if args.test and batch>1000: break
 
-  #Get the average loss across whole epoch (not same as average of per-batch averages)
+  #Save some epoch metrics
+  training_info["flop_history"].append(training_info["flop_history"][-1]+flops) if len(training_info["flop_history"])>0 else training_info["flop_history"].append(flops)
+  training_info["N_history"].append(training_info["N_history"][-1]+n_total)     if len(training_info["N_history"])>0    else training_info["N_history"].append(n_total)
   epoch_loss /= n_samples
   print(f"train loss={epoch_loss} best_batch_loss={best_loss}", flush=True)
   return epoch_loss
@@ -195,6 +208,9 @@ if __name__ == "__main__":
         "test_losses":[],
         "train_losses":[],
         "lr_history":[],
+        "flop_history":[],
+        "N_history":[],
+        "flop_per_jet":None,
         "stopped_nonfinite":False,
     }
     if args.model_checkpoint:
@@ -215,7 +231,7 @@ if __name__ == "__main__":
       #Run the training loop and check for errors
       try:
         starttime=time.time()
-        train_loss = train(model,train_loader,args)
+        train_loss = train(model,train_loader,args,training_info)
         training_info["train_losses"].append(train_loss)
         train_time=(time.time()-starttime)/60
 
@@ -272,6 +288,9 @@ if __name__ == "__main__":
     results["train_losses"]=training_info["train_losses"]
     results["test_losses"]=training_info["test_losses"]
     results["lr_history"]=training_info["lr_history"]
+    results["flop_history"]=training_info["flop_history"]
+    results["N_history"]=training_info["N_history"]
+    results["flop_per_jet"]=training_info["flop_per_jet"]
     results["early_stopped"]=training_info["patience_counter"]>=args.patience
 
     #Make validation plots against the ORIGINAL validation file, same as for the other architectures
@@ -279,9 +298,9 @@ if __name__ == "__main__":
     val_loader=helpers.get_loader(args.val_file, args, train=False)
     if training_info["stopped_nonfinite"]:
       print("Training stopped on a non-finite value; final generated validation plots will be marked unavailable.", flush=True)
-      helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["original", "generated"], unavailable_model_reasons=["training stopped on nan/inf loss or parameters"],)
+      helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["target", "generated"], unavailable_model_reasons=["training stopped on nan/inf loss or parameters"],)
     else:
-      helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["original", "generated"])
+      helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["target", "generated"])
 
     #update metadata with some result ddinfo
     helpers.append_result_metadata(args,results)

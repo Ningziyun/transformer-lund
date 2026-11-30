@@ -1214,6 +1214,9 @@ def load_checkpoint_losses_lr(args, checkpoint_info, training_info):
     training_info["test_losses"] = list(checkpoint_info.get("test_losses", []))
     training_info["train_losses"] = list(checkpoint_info.get("train_losses", []))
     training_info["lr_history"] = list(checkpoint_info.get("lr_history", []))
+    training_info["flop_history"] = list(checkpoint_info.get("flop_history", []))
+    training_info["N_history"] = list(checkpoint_info.get("N_history", []))
+    training_info["flop_per_jet"] = checkpoint_info.get("flop_per_jet", None)
 
 def save_torchpickle(model, model_path):
     torch.save(model, model_path)
@@ -1282,7 +1285,7 @@ def common_training_args(parser):
     parser.add_argument("--preprocess", type=str, default=None, choices=["log","linear","standardize","logstd","logit","shiftpad"], help="Preprocess the output (default: None")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",help="")
 
-    parser.add_argument("--batch-size", type=int, default=256, help="Batch size")
+    parser.add_argument("--batch-size", type=int, default=1024, help="Batch size")
     parser.add_argument("--num-workers", type=int, default=1, help="DataLoader workers")
     parser.add_argument("--shuffle", action="store_true", default=True, help="Shuffle training loader (default: True)")
     parser.add_argument("--no-shuffle", dest="shuffle", action="store_false", help="Disable shuffle")
