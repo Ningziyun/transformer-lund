@@ -1281,7 +1281,7 @@ def common_training_args(parser):
 
     # data / io
     parser.add_argument("--input-format", type=str, choices=["ktdr","4vec","relvec","lundtree"], default="relvec", help="What format of inputs we are using")
-    parser.add_argument("--num-constituents", type=int, default=20, help="Number of constituents")
+    parser.add_argument("--num-constituents", type=int, default=100, help="Number of constituents")
     parser.add_argument("--preprocess", type=str, default=None, choices=["log","linear","standardize","logstd","logit","shiftpad"], help="Preprocess the output (default: None")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",help="")
 
@@ -1303,7 +1303,7 @@ def common_training_args(parser):
 
     # training
     parser.add_argument("--epochs", type=int, default=10, help="Number of epochs")
-    parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
+    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--optimizer", type=str, default="adamw", choices=["adam", "adamw"], help="Optimizer")
     parser.add_argument("--weight-decay", type=float, default=1e-2, help="Optimizer weight decay")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient norm clipping. Set <=0 to disable")

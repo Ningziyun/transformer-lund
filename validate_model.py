@@ -19,7 +19,7 @@ if __name__ == "__main__":
         for argv in sys.argv[1:]:
             if "--" in argv: ignore_list.append(argv.replace("--","").replace("-","_"))
         for key, value in samples.pop("saved_args").items():
-            if hasattr(args, key) and key not in ignore_list and key != "validation_samples":
+            if hasattr(args, key) and key not in ignore_list and key not in ("validation_samples", "device"):
                 setattr(args, key, value)
         if "plot_dir" not in ignore_list:
             args.plot_dir = os.path.dirname(os.path.abspath(args.validation_samples))
@@ -34,14 +34,11 @@ if __name__ == "__main__":
         device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device is None else args.device
         print(f"Running on device: {device}", flush=True)
 
-        # load and preprocess data
-        print(f"Loading training set", flush=True)
-        train_loader,test_loader=get_loaders(args)
-        X_example, _, jet_example=format_input(next(iter(train_loader)), **helpers.format_input_args(args))
-
-        cond_shape=[0]
-        if args.conditional:
-            cond_shape=jet_example.shape
+        # load and preprocess data, binned (VQGPT) models are validated against their original-format --val-file
+        if args.test_file is None:
+            args.test_file = checkpoint_info.get("args", {}).get("val_file")
+        print(f"Loading validation set {args.test_file}", flush=True)
+        test_loader=get_loader(args.test_file, args, train=False)
 
         #load model
         print(f"Loading model", flush=True)

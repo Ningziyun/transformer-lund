@@ -645,6 +645,8 @@ def lund_plot_ratio(
     unavailable_notes=None,
     min_reference_count=5,
     max_abs_diff=1.0,
+    name="lund_ratio",
+    title="Lund Plane Fractional Difference",
 ):
 
     #Sanity check input size
@@ -728,7 +730,7 @@ def lund_plot_ratio(
         cbar.set_label(r"$(original - generated) / original$")
 
     #Add label
-    fig.suptitle("Lund Plane Fractional Difference", fontsize=14, y=0.985)
+    fig.suptitle(title, fontsize=14, y=0.985)
     note_lines = _plot_note_from_common(common_items, unavailable_notes)
     note_lines.append(f"Masked original bins with < {max(1, int(min_reference_count))} entries; color clipped at +/- {vmax:.3g}")
     bottom_margin = 0.13 if note_lines else 0.09
@@ -737,16 +739,15 @@ def lund_plot_ratio(
         fig.text(0.08, 0.025, _wrapped_note(note_lines, width=150), ha="left", va="bottom", fontsize=8,)
 
     #Save some metrics
-    store_hist_metrics(results, "lund", hist_metrics(reference_counts, comparison_counts)) #unweighted counts, sumw2 = counts
-    if results: results["lund_mean_diff"]=(ratio_map[~np.isnan(ratio_map)]**2).mean()
+    store_hist_metrics(results, name, hist_metrics(reference_counts, comparison_counts)) #unweighted counts, sumw2 = counts
+    if results is not None: results[f"{name}_mean_diff"]=(ratio_map[~np.isnan(ratio_map)]**2).mean()
     print("lund_mean_diff",(ratio_map[~np.isnan(ratio_map)]**2).mean())
 
     #save
-    name = "lund_ratio_diff"
     fig.savefig(os.path.join(out_dir, name + ".png"), bbox_inches="tight")
     fig.savefig(os.path.join(out_dir, name + ".pdf"), bbox_inches="tight")
     plt.close(fig)
-    print(f"Plotting lund-plane diff to {out_dir}/{name}.pdf")
+    print(f"Plotting lund-plot to {out_dir}/{name}.pdf")
 
 
 def EEC_plot(plot_inputs, results=None, labels=["original","generated","predicted"], out_dir="./Plots/", chunk_size=1000,):
@@ -1376,26 +1377,6 @@ def load_validation_samples(path):
       "saved_args": json.loads(str(data["args"])) if "args" in data else {},
   }
 
-def lundtree_validation_plots(plot_inputs, jet_list, args, labels, results=None):
-  """
-  Lund-tree validation plots of physical tokens [Njet, Nnodes, Nfeat+1] per sample: reconstruct the constituents for the
-  EEC, E3C and high-level plots, and return the Lund graphs and the primary- and full-plane [log(kt), log(1/DR)] points per sample.
-  """
-  #The jet direction and pT come from the conditioning jet
-  root_kinematics = jet_list.numpy().astype(np.float64)[:, :3]
-
-  #Reconstruct the constituent 4-vectors for the jet-level plots
-  summaries = [helpers_lundtree.summarize_trees(p, root_kinematics) for p in plot_inputs]
-  for summary, label in zip(summaries, labels):
-    print(f"{label}: {summary['failed']}/{len(summary['tokens'])} trees could not be reconstructed", flush=True)
-    if results and label != labels[0]: results["frac_unreconstructed"] = summary["failed"]/len(summary["tokens"])
-  constituent_inputs = [summary["constituents"] for summary in summaries]
-  EEC_plot(constituent_inputs, results, labels=labels, out_dir=args.plot_dir)
-  E3C_plot(constituent_inputs, results, labels=labels, out_dir=args.plot_dir)
-  highlevel_plot(constituent_inputs, results, labels=labels, out_dir=args.plot_dir)
-
-  return [summary["graphs"] for summary in summaries], [summary["primary"] for summary in summaries], [summary["full"] for summary in summaries]
-
 def plot_validation_samples(args, original, generated, jet_list, labels, unavailable_reasons, results=None, overwrite_metadata=False):
   """Make all validation plots from the original and generated samples, see validate_unbinned_models."""
   with torch.inference_mode():
@@ -1455,7 +1436,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
       print(generated_np[0][0])
 
     # ---------------------------------------------------------------------
-    # Make the plots
+    # Do some steps for lund-tree first
     # ---------------------------------------------------------------------
     if args.input_format=="lundtree":
       lundtree_projection_plot(
@@ -1463,23 +1444,40 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
           flat_plot_inputs,
           labels=active_labels,
           out_dir=args.plot_dir,
-          name="projection",
+          name="projection_treeformat",
           unavailable_notes=unavailable_notes,
           results=results,
       )
-    else:
+
+      #The jet direction and pT come from the conditioning jet
+      root_kinematics = jet_list.numpy().astype(np.float64)[:, :3]
+
+      #Reconstruct the constituent 4-vectors for the jet-level plots
+      summaries = [helpers_lundtree.summarize_trees(p, root_kinematics) for p in plot_inputs]
+      for summary, label in zip(summaries, labels):
+        print(f"{label}: {summary['failed']}/{len(summary['tokens'])} trees could not be reconstructed", flush=True)
+        if results and label != labels[0]: results["frac_unreconstructed"] = summary["failed"]/len(summary["tokens"])
+      constituent_inputs = [summary["constituents"] for summary in summaries]
+      lund_graphs, lund_inputs, lund_full_inputs=[summary["graphs"] for summary in summaries], [summary["primary"] for summary in summaries], [summary["full"] for summary in summaries]
+
+    # ---------------------------------------------------------------------
+    # Make the plots related to 4-vectors
+    # ---------------------------------------------------------------------
+    if args.input_format=="4vec":
+        constituent_inputs=plot_inputs
+
+    if args.input_format=="relvec":
+      #make also the relvec plot in this case
       projection_plot(
           args,
           flat_plot_inputs,
           labels=active_labels,
           out_dir=args.plot_dir,
-          name="projection",
-          feature_labels=PROJECTION_LABELS.get(args.input_format),
+          name="projection_relvec",
+          feature_labels=PROJECTION_LABELS["relvec"],
           unavailable_notes=unavailable_notes,
           results=results,
       )
-
-    if args.input_format=="relvec":
 
       #Clear memory and remake
       for p in plot_inputs: del p
@@ -1487,50 +1485,55 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
       original_np=helpers.make_absolute_constituents(original_np,jet_list.numpy())
       generated_np = [helpers.make_absolute_constituents(g,jet_list.numpy()) for g in generated_np]
       plot_inputs = [original_np] + generated_np
-      flat_plot_inputs = [p.reshape(-1,p.shape[-1]) for p in plot_inputs]
 
-      projection_plot(
-        args,
-        flat_plot_inputs,
-        labels=active_labels,
-        out_dir=args.plot_dir,
-        name="projection_4vec",
-        feature_labels=PROJECTION_LABELS["4vec"],
-        unavailable_notes=unavailable_notes,
-        results=results,
-      )
+      constituent_inputs=plot_inputs
 
-    if args.input_format=="4vec" or args.input_format=="relvec":
+    if args.input_format!="ktdr":
+        flat_constituent_inputs = [p.reshape(-1,p.shape[-1]) for p in constituent_inputs]
+
+        projection_plot(
+          args,
+          flat_constituent_inputs,
+          labels=active_labels,
+          out_dir=args.plot_dir,
+          name="projection_4vec",
+          feature_labels=PROJECTION_LABELS["4vec"],
+          unavailable_notes=unavailable_notes,
+          results=results,
+        )
+
         EEC_plot(
-          plot_inputs,
+          constituent_inputs,
           results,
           labels=active_labels,
           out_dir=args.plot_dir,
-                )
+        )
 
         E3C_plot(
-          plot_inputs,
+          constituent_inputs,
           results,
           labels=active_labels,
           out_dir=args.plot_dir,
-                )
+        )
 
         highlevel_plot(
-          plot_inputs,
+          constituent_inputs,
           results,
           labels=active_labels,
           out_dir=args.plot_dir,
-                )
+        )
 
+    # ---------------------------------------------------------------------
+    # Make the plots related to Lund-plane
+    # ---------------------------------------------------------------------
     #If 4-vec input recalculate the lund-plane
     #Lund graphs and the primary (lund_inputs) and full (lund_full_inputs) Lund plane, the primary plane is the
     #hard-branch subset of the full tree so both come from one tree per jet. ktdr only has the primary chain.
+    #For lundtree made already above
     if args.input_format == "ktdr":
       lund_inputs = flat_plot_inputs
       lund_graphs = [[helpers_lundtree.lund_chain_graph(points) for points in p] for p in plot_inputs]
-    elif args.input_format == "lundtree":
-      lund_graphs, lund_inputs, lund_full_inputs = lundtree_validation_plots(plot_inputs, jet_list, args, active_labels, results)
-    else:
+    elif args.input_format != "lundtree":
       #Free up some memory
       for p in plot_inputs: del p
       for p in flat_plot_inputs: del p
@@ -1551,7 +1554,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
 
     #Projections of the primary and the full Lund plane (for ktdr the primary plane is already the projection plot)
     if args.input_format != "ktdr":
-      for name, inputs in (("projection_lund", lund_inputs), ("projection_lund_full", lund_full_inputs)):
+      for name, inputs in (("projection_lund_primary", lund_inputs), ("projection_lund_full", lund_full_inputs)):
         projection_plot(
             args,
             inputs,
@@ -1590,6 +1593,8 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         unavailable_notes=unavailable_notes,
         min_reference_count=args.hist_ratio_min_count,
         max_abs_diff=args.hist_ratio_vmax,
+        name="lund_primary_ratio",
+        title="Primary Lund Plane Fractional Difference",
     )
 
     #Full Lund plane, every split of the tree (not available for ktdr)
@@ -1607,6 +1612,23 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
           name="lund_full",
           title="Full Lund Plane Distribution",
       )
+
+      lund_plot_ratio(
+        lund_full_inputs,
+        results=results,
+        Njet=Njet,
+        labels=active_labels,
+        out_dir=args.plot_dir,
+        hist2d_xrange=args.hist2d_xrange,
+        hist2d_yrange=args.hist2d_yrange,
+        hist2d_bins=args.hist2d_bins,
+        hist2d_shape=args.hist2d_shape,
+        unavailable_notes=unavailable_notes,
+        min_reference_count=args.hist_ratio_min_count,
+        max_abs_diff=args.hist_ratio_vmax,
+        name="lund_full_ratio",
+        title="Full Lund Plane Fractional Difference",
+    )
 
     #Representative Lund-tree graphs and their topology
     lund_graph_plot(lund_graphs, labels=active_labels, out_dir=args.plot_dir, seed=args.seed)

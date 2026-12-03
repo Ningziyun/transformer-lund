@@ -204,11 +204,6 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
             for jj in range(min(len(unpacked_const["part_energy"][ii]),Npad_const)):
               constituents[ii,jj,:]=[unpacked_const["part_energy"][ii][jj],unpacked_const["part_px"][ii][jj],unpacked_const["part_py"][ii][jj],unpacked_const["part_pz"][ii][jj]]
 
-          #Make the full lund-tree from all the constituents, before the wide-angle masking below
-          #NOTE: moving this after the masking would build it from the same constituents as the lund-plane
-          if lundtree:
-            tree_tokens = helpers.make_lundtree(constituents, Npad_const)
-
           #Also load in the deta and dphi from JetClass, this seems to have buggy features with const delta_eta>>1
           part_deta=np.zeros([Njet,Npad_const])
           part_dphi=np.zeros([Njet,Npad_const])
@@ -279,6 +274,9 @@ def load_and_lundplane(files, treename, outdir="inputFiles/", outname="qcd.h5", 
           const_deta  = np.take_along_axis(const_deta,  sort_idx, axis=1)
           const_dphi  = np.take_along_axis(const_dphi,  sort_idx, axis=1)
           const_m  = np.take_along_axis(const_m,  sort_idx, axis=1)
+
+          if lundtree:
+            tree_tokens = helpers.make_lundtree(constituents, Npad_const)
 
           #Make the lund-jet place
           ljp=helpers.make_lundplane(constituents, Npad_ljp)

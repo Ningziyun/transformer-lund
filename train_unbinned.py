@@ -21,10 +21,7 @@ class NonFiniteLossError(RuntimeError):
 # ---------------------------------------------------------------------
 def evaluate_loss(model,args,X,mask=None,c=None):
 
-  if args.input_format=="4vec" and args.flatten:
-    w=flatten_weight(X,device=device)
-  else:
-    w=torch.ones(X.shape[0:-1],device=device) #dim=[Nbatch,Nconst]
+  w=torch.ones(X.shape[0:-1],device=device) #dim=[Nbatch,Nconst]
 
   #For all flow-based models
   if args.architecture=="NF" or args.architecture=="Diffusion" or args.architecture=="SDE" or args.architecture=="CNF":
@@ -319,6 +316,7 @@ if __name__ == "__main__":
     #Store some results in a dictionary
     results={}
     results["model_paramaters"]=modelstats.total_params
+    results["mult_adds"]=modelstats.mult_adds
     results["best_epoch"]=training_info["best_epoch"]
     results["best_loss"]=training_info["best_loss"]
     results["checkpoint"]="checkpoints/best.pt"

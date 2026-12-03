@@ -277,6 +277,7 @@ if __name__ == "__main__":
     #Store some results in a dictionary
     results={}
     results["model_paramaters"]=modelstats.total_params
+    results["mult_adds"]=modelstats.mult_adds
     results["trainable_paramaters"]=modelstats.trainable_params
     results["best_epoch"]=training_info["best_epoch"]
     results["best_loss"]=training_info["best_loss"]
