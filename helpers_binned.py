@@ -19,8 +19,7 @@ class codes_stream_dataset(helpers.block_stream_dataset):
   """
   Token codes written by encode_vqvae.py, streamed from disk like the original-format loaders (helpers.block_stream_dataset):
     codes [n_jets, n_const, n_levels] (-1 = padded constituent), yielded as int64
-    cond  [n_jets, 5] = [pt, eta, phi, m, N_const] float32 (same vector as jet_data of the original-format loader),
-          only if add_conditional
+    cond  [n_jets, J] float32 (same vector as jet_data of the original-format loader), only if add_conditional
   Each batch is codes, or [codes, cond].
 
   Codes files written before the "cond" dataset existed are read too: the conditioning is then built from
@@ -35,6 +34,7 @@ class codes_stream_dataset(helpers.block_stream_dataset):
       chunk_rows=helpers._chunk_rows(f["constituents"]["codes"])
       self.attrs={k: (v.item() if np.ndim(v)==0 and hasattr(v, "item") else v) for k, v in f.attrs.items()}
       self.has_cond="cond" in f
+      self.cond_dim=f["cond"].shape[1] if self.has_cond else 5 #older files: [pt, eta, phi, m, N_const], see _read
       has_jet="jet" in f and all(k in f["jet"] for k in ["Pt","Eta","Phi","M"])
     if add_conditional and not (self.has_cond or has_jet):
       raise ValueError(f"{file_path} has no 'cond' dataset or jet group: cannot run --conditional")
@@ -47,11 +47,11 @@ class codes_stream_dataset(helpers.block_stream_dataset):
         drop_last=drop_last, max_jets=max_jets, num_workers=num_workers, chunk_rows=chunk_rows)
 
   def _read(self, f, blocks, need_cond=None):
-    """(start, stop) row ranges -> codes [n, C, Q] int32, cond [n, 5] float32 or None"""
+    """(start, stop) row ranges -> codes [n, C, Q] int32, cond [n, cond_dim] float32 or None"""
     need_cond = self.add_conditional if need_cond is None else need_cond
     n = sum(e-s for s, e in blocks)
     codes = np.empty((n, self.n_const, self.n_levels), dtype=np.int32)
-    cond = np.empty((n, 5), dtype=np.float32) if need_cond else None
+    cond = np.empty((n, self.cond_dim), dtype=np.float32) if need_cond else None
     pos = 0
     for s, e in blocks:
       codes[pos:pos+e-s] = f["constituents"]["codes"][s:e]
@@ -73,7 +73,7 @@ class codes_stream_dataset(helpers.block_stream_dataset):
 
   @property
   def cond(self):
-    """the full [n_jets, 5] conditioning (20 bytes per jet, so fine to hold), e.g. for model.fit_cond_normalisation"""
+    """the full [n_jets, cond_dim] conditioning (a few floats per jet, so fine to hold), e.g. for model.fit_cond_normalisation"""
     if self._cond_cache is None:
       if self.has_cond:
         with h5py.File(self.file_path, "r") as f:
@@ -88,6 +88,7 @@ def get_code_loaders(args):
     if args.input_format!=tokenizer_args["input_format"]:
         print(f"Setting --input_format {tokenizer_args['input_format']} (from the tokenizer, was {args.input_format})", flush=True)
         args.input_format=tokenizer_args["input_format"]
+        args.preprocess=tokenizer_args.get("preprocess")
         if args.input_format=="4vec" or args.input_format=="relvec": #NOTE preprocessing is applied in the lunddata script
             args.preprocess="logstd"
 

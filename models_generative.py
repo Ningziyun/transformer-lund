@@ -112,7 +112,7 @@ class VectorFieldTrans(nn.Module):
   z: [B, C, F]
   c: [B, E] (context embded from original size M to same embedding dimension [B, M] -> [B, E]
   """
-  def __init__(self, n_feat, n_max, embed_dim=256, num_heads=2, num_layers=2, ff_dim=512, time_dim=64, n_register=4,):
+  def __init__(self, n_feat, n_max, embed_dim=256, num_heads=2, num_layers=2, ff_dim=512, time_dim=64, n_register=4, positional=False):
     super().__init__()
 
     self.n_feat=n_feat
@@ -143,6 +143,13 @@ class VectorFieldTrans(nn.Module):
     if n_register > 0:
         self.registers = nn.Parameter(0.02 * torch.randn(1, n_register, embed_dim))
 
+    # learned position embedding, for sequences whose order carries information (preorder Lund trees). Without it the
+    # encoder is permutation equivariant, which is fine for constituent sets
+    self.positional = positional
+    if positional:
+        self.pos_embed = nn.Parameter(torch.zeros(1, n_max, embed_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
   def forward(self, z, t, c=None, N=None, valid=None): #FIXME, there is a couple places where both the N, valid, and embedding c are provided redundatnly together. Might be a better interface somehow?
     tt = t.expand(z.shape[0], 1) #should be on device
     if self.time_dim>1:
@@ -159,6 +166,8 @@ class VectorFieldTrans(nn.Module):
     if valid is None:
         valid = torch.ones(z.shape[0], self.n_max, dtype=torch.bool, device=z.device)
     zctr=self.embed(z) + conds # (batch, seq_len, embed_dim)
+    if self.positional:
+        zctr = zctr + self.pos_embed
 
     # prepend registers, which also receive g, so they are never masked
     if self.n_register > 0:
@@ -588,12 +597,10 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
         c = c.to(device)
       nbatch, steps, ntoken = out_dimensions
       seq=torch.zeros(nbatch,1,ntoken,device=device)
-      pending=torch.ones(nbatch, dtype=torch.long, device=device) #open child slots per tree
-      trackers = [helpers_lundtree.TreeWalker(prepocessed=True) for _ in range(nbatch)]
+      builder = helpers_lundtree.TreeBuilder(nbatch, steps, pad_value=self.pad_value) #tree grammar and context of the next node
 
       for step in range(steps):
-          active = pending > 0
-          if not active.any():
+          if builder.done():
             pad = torch.full((nbatch, steps-step, ntoken), float(self.pad_value), device=device)
             seq = torch.cat([seq, pad], dim=1)
             break
@@ -602,22 +609,8 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
           features = self.sample_mixture(params[:,-1], self.input_dim)
           split = torch.bernoulli(torch.sigmoid(split_logits[:,-1])).bool()
 
-          #The root always splits, a split needs room for the node budget: nodes so far + this one + open slots after it
-          if step == 0:
-            split = torch.ones_like(split)
-          split = split & (step + 1 + pending + 1 <= steps)
-
-          features = features*split[:,None]
-          #Context of each tree's next node, following its stack of open branches
-          features_np, split_np, active_np = features.cpu().numpy(), split.cpu().numpy(), active.cpu().numpy()
-          context = np.zeros((nbatch, self.n_context))
-          for row in np.flatnonzero(active_np):
-            trackers[row].step(features_np[row], split_np[row])
-            context[row] = trackers[row].context()
-          context = torch.as_tensor(context, dtype=features.dtype, device=device)
-          token = torch.cat([features, context, split[:,None].float()], dim=-1)
-          token = torch.where(active[:,None], token, torch.full_like(token, self.pad_value))
-          pending = torch.where(active, pending + 2*split.long() - 1, pending)
+          token = builder.step(features.cpu().numpy(), split.cpu().numpy())
+          token = torch.as_tensor(token, dtype=seq.dtype, device=device)
           seq = torch.cat([seq, token[:,None,:]], dim=1) #append it
 
       return seq[:,1:,:]
@@ -772,7 +765,7 @@ class FlowMatching(nn.Module):
     """
     Code running the full flow mathing algorithm
     """
-    def __init__(self, n_feat, n_max, c_dim, hidden_dim, time_dim, Nembed_dim, steps, architecture, num_heads, num_layers, ff_dim, n_register):
+    def __init__(self, n_feat, n_max, c_dim, hidden_dim, time_dim, Nembed_dim, steps, architecture, num_heads, num_layers, ff_dim, n_register, positional=False):
         super().__init__()
 
         self.n_feat=n_feat
@@ -790,7 +783,7 @@ class FlowMatching(nn.Module):
             #Will put both the N and c condtioners into same embedding dim as the flow
             if Nembed_dim>0: Nembed_dim=hidden_dim 
             self.cond_embed = nn.Sequential(nn.Linear(c_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
-            self.vf=VectorFieldTrans(n_feat=n_feat, n_max=n_max, embed_dim=hidden_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, time_dim=time_dim, n_register=n_register)
+            self.vf=VectorFieldTrans(n_feat=n_feat, n_max=n_max, embed_dim=hidden_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, time_dim=time_dim, n_register=n_register, positional=positional)
 
         #Set the timegrid
         self.register_buffer("time_grid", torch.linspace(0,1,steps+1))
@@ -895,8 +888,13 @@ class model_FM(nn.Module):
     for intermediate t and train for intermediate time as well. The flow is then u=x_1-x_0 (which is time and intermediate x independent!)
 
     Wrapper around the full FlowMatching class right now, layer of abstraction if want to add conditoning later
+
+    With lund_tree the inputs are full Lund-tree tokens [features..., context..., split] (see helpers_lundtree). The flow only
+    sees [features..., split] of each node, p(N) learns the number of nodes, and the transformer gets a position embedding
+    since the preorder matters. Generation thresholds the split flag and builds valid trees node by node with a
+    helpers_lundtree.TreeBuilder, which also recomputes the context.
     """
-    def __init__(self, input_shape, cond_shape, hidden_dim=128, time_dim=64, Nembed_dim=16, steps=50, multi_loss=False, pad_value=-1, architecture="mlp", num_heads=2, num_layers=2, ff_dim=512, n_register=4):
+    def __init__(self, input_shape, cond_shape, hidden_dim=128, time_dim=64, Nembed_dim=16, steps=50, multi_loss=False, pad_value=-1, architecture="mlp", num_heads=2, num_layers=2, ff_dim=512, n_register=4, lund_tree=False):
         config = _init_config(locals())  # constructor arguments: rebuild with build_model()
         super().__init__()
         self.config = config
@@ -908,6 +906,11 @@ class model_FM(nn.Module):
         self.multi_loss=multi_loss
         self.fitted=False
         self.architecture=architecture
+        self.lund_tree=lund_tree
+
+        if self.lund_tree:
+            self.n_feat=len(helpers_lundtree.SPLIT_FEATURE_NAMES)+1 #the context columns follow from the tree
+            self.multi_loss=multi_loss=True #the number of nodes varies per tree
 
         if self.multi_loss:
             # p(N): learn multiplicity via a categorical paramater from N = 0 ... n_max . Can also make it conditional p(N|c) if N vary across class and pt
@@ -919,7 +922,7 @@ class model_FM(nn.Module):
             Nembed_dim=0
 
         #NOTE: in MLP setup input is dimension # [B, Nconst*Nfeat] while in transformer # [B, Nconst, Nfeat]
-        self.fm=FlowMatching(n_feat=self.n_feat, n_max=self.n_max, c_dim=self.c_dim, hidden_dim=hidden_dim, time_dim=time_dim, Nembed_dim=Nembed_dim, steps=steps, architecture=self.architecture, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, n_register=n_register) # learn density estimation p(X|c) or p(x|N,c) depeding if Nembed_dim provided,
+        self.fm=FlowMatching(n_feat=self.n_feat, n_max=self.n_max, c_dim=self.c_dim, hidden_dim=hidden_dim, time_dim=time_dim, Nembed_dim=Nembed_dim, steps=steps, architecture=self.architecture, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, n_register=n_register, positional=self.lund_tree) # learn density estimation p(X|c) or p(x|N,c) depeding if Nembed_dim provided,
 
     def _count_logits(self, c, B):
         if self.c_dim > 0:
@@ -939,6 +942,14 @@ class model_FM(nn.Module):
             return valid_c.repeat_interleave(self.n_feat, dim=1)   # [B, n_max*n_feat]
         return valid_c[:, :, None]                                  # [B, n_max, 1]
 
+    def _flow_inputs(self, x, pad_mask=None):
+        """Lund trees: the pad mask follows from the split flag, and the context columns (rebuilt when generating) are dropped"""
+        if not self.lund_tree:
+            return x, pad_mask
+        if pad_mask is None:
+            pad_mask = x[..., -1] == self.pad_value
+        return torch.cat([x[..., :self.n_feat-1], x[..., -1:]], dim=-1), pad_mask
+
     @torch.no_grad()
     def fit_count_prior(self, N_train, smoothing=0.0, freeze=False):
         """
@@ -950,6 +961,7 @@ class model_FM(nn.Module):
         self.fitted=True
 
     def forward(self, x, c=None, pad_mask=None):
+        x, pad_mask = self._flow_inputs(x, pad_mask)
         if self.architecture=="mlp":
             x=x.view(x.shape[0], -1)
         t=torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
@@ -966,6 +978,7 @@ class model_FM(nn.Module):
         return self.fm(x, t, c, N, valid)
 
     def mse_loss(self, x, c=None, pad_mask=None, lambda_ce=1.0):
+        x, pad_mask = self._flow_inputs(x, pad_mask)
         if self.architecture=="mlp":
             x=x.view(x.shape[0], -1)
 
@@ -1003,6 +1016,14 @@ class model_FM(nn.Module):
 
             #Generate the samples
             samples=self.fm.generate(out_dimensions[0], c, valid, N)
+
+            #Lund trees: [features..., split] -> valid tree tokens with the context, padded with pad_value
+            if self.lund_tree:
+                samples = samples.reshape(out_dimensions[0], self.n_max, self.n_feat).cpu().numpy()
+                builder = helpers_lundtree.TreeBuilder(len(samples), N.cpu().numpy(), self.pad_value)
+                for index in range(self.n_max):
+                    builder.step(samples[:, index, :-1], samples[:, index, -1] > 0.5)
+                return torch.as_tensor(builder.tokens(self.n_max), device=N.device).view(out_dimensions)
 
             #Return the samples masked 
             samples = samples + (1 - valid) * self.pad_value #mask the output
@@ -1742,8 +1763,8 @@ class model_gpt_transformer(nn.Module):
         return allowed
 
     @torch.no_grad()
-    def generate_codes(self, n, c=None, n_max=None, temperature=None, top_k=None, min_const=1):
-        """Sample n jets -> codes (n, n_max, Q), -1 where padded."""
+    def generate_codes(self, n, c=None, n_max=None, temperature=None, top_k=None, min_const=1, builder=None):
+        """Sample n jets -> codes (n, n_max, Q), -1 where padded. A helpers_lundtree.TreeBuilder makes the sequences follow the tree grammar."""
         device = next(self.parameters()).device
         n_max = self.N if n_max is None else min(n_max, self.N)
         temperature = self.temperature if temperature is None else temperature
@@ -1754,6 +1775,7 @@ class model_gpt_transformer(nn.Module):
         seq = torch.full((n, 1), self.BOS, dtype=torch.long, device=device)
         done = torch.zeros(n, dtype=torch.bool, device=device)
         last = n_max * self.Q
+        offset = torch.arange(self.Q, device=device) * self.K
         for pos in range(last + 1):
             logits = self.forward(seq, c)[:, -1] / max(temperature, 1e-6)
             allowed = self._allowed(pos, device)
@@ -1763,6 +1785,18 @@ class model_gpt_transformer(nn.Module):
             if pos < min_const * self.Q:
                 allowed[self.EOS] = False
             logits = logits.masked_fill(~allowed, float("-inf"))
+
+            #Lund trees: each completed node is decoded and follows the tree grammar, the jet ends exactly when its tree is complete
+            if builder is not None and pos % self.Q == 0:
+                if pos > 0:
+                    node = seq[:, -self.Q:] - offset
+                    node = self.tokenizer.decode(torch.where(node < self.K, node, -1)[:, None]).cpu().numpy()[:, 0]
+                    builder.step(node[:, :-1], node[:, -1] > 0.5)
+                complete = torch.as_tensor(builder.pending == 0, device=device)
+                eos_only = torch.full_like(logits, float("-inf"))
+                eos_only[:, self.EOS] = 0.0
+                logits[:, self.EOS] = float("-inf")
+                logits = torch.where(complete[:, None], eos_only, logits)
             if top_k:
                 kth = torch.topk(logits, top_k, dim=-1).values[:, -1:]
                 logits = logits.masked_fill(logits < kth, float("-inf"))
@@ -1785,11 +1819,15 @@ class model_gpt_transformer(nn.Module):
     def generate(self, out_dimensions, c=None):
         """out_dimensions (B, N, F) -> (B, N, F) pre-processed features, pad_value where padded."""
         B, N_out, F_out = int(out_dimensions[0]), int(out_dimensions[1]), int(out_dimensions[2])
-        if F_out != self.n_feat:
+        lund_tree = self.tokenizer.input_format == "lundtree"  # tokenizer decodes [features..., split] of each node
+        if F_out != self.n_feat and not lund_tree:
             raise ValueError(f"requested {F_out} features, tokenizer decodes {self.n_feat}")
         if self.cond_dim > 0 and c is None:
             raise ValueError("conditional VQGPT model: generate() needs the jet conditioning c")
-        codes = self.generate_codes(B, c, n_max=N_out)
+        builder = helpers_lundtree.TreeBuilder(B, min(N_out, self.N), self.pad_value) if lund_tree else None
+        codes = self.generate_codes(B, c, n_max=N_out, builder=builder)
+        if lund_tree:  # tree tokens [features..., context..., split], built node by node in generate_codes
+            return torch.as_tensor(builder.tokens(N_out), device=codes.device)
         X = self.tokenizer.decode(codes)  # (B, n, F), pad_value in padded slots
         if X.shape[1] < N_out:
             X = torch.cat([X, torch.full((B, N_out - X.shape[1], F_out), float(self.pad_value), device=X.device)], 1)

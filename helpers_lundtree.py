@@ -151,6 +151,49 @@ def preprocess_trees(features, splits):
     prepocessed[internal] = preprocess_features(features[internal], bounds[internal])
     return prepocessed, context
 
+class TreeBuilder:
+    '''
+    Builds a batch of trees node by node from model-space features and split decisions, with the tree grammar: the root always
+    splits, a node only splits if the node budget n_nodes (scalar or per tree) leaves room for the open slots, and once every
+    slot is closed the tree is complete. Leaves get zero features, varphi is wrapped into [-pi, pi) and a TreeWalker per tree
+    tracks the context of its next node. tokens() returns every node built so far. Used by the generation of every model.
+    '''
+    def __init__(self, n_trees, n_nodes, pad_value=-1):
+        self.n_nodes = np.broadcast_to(np.asarray(n_nodes, dtype=int), (n_trees,))
+        self.pending = (self.n_nodes > 0).astype(int)  #open child slots per tree, including the next node
+        self.index = 0
+        self.pad_value = pad_value
+        self.walkers = [TreeWalker(prepocessed=True) for _ in range(n_trees)]
+        self.n_token = len(SPLIT_FEATURE_NAMES) + len(CONTEXT_NAMES) + 1
+        self.history = []
+
+    def done(self):
+        return not (self.pending > 0).any()
+
+    def step(self, features, split):
+        '''Next node of every tree from features [N, >=F] and split decisions [N] -> tokens [N, F+Ncontext+1], pad_value for complete trees'''
+        nfeat = len(SPLIT_FEATURE_NAMES)
+        active = self.pending > 0
+        split = (np.asarray(split, dtype=bool) | (self.index == 0)) & (self.index + 1 + self.pending + 1 <= self.n_nodes) & active
+        features = np.array(features, dtype=np.float64)[:, :nfeat] * split[:, None]
+        features[:, VARPHI] = np.remainder(features[:, VARPHI] + np.pi, 2 * np.pi) - np.pi
+        tokens = np.full((len(split), self.n_token), float(self.pad_value))
+        for row in np.flatnonzero(active):
+            self.walkers[row].step(features[row], split[row])
+            tokens[row] = np.concatenate([features[row], self.walkers[row].context(), [float(split[row])]])
+        self.pending = np.where(active, self.pending + 2 * split - 1, self.pending)
+        self.index += 1
+        self.history.append(tokens)
+        return tokens
+
+    def tokens(self, n_max):
+        '''Model tokens [N, n_max, F+Ncontext+1] of the nodes built so far, padded with pad_value'''
+        out = np.full((len(self.n_nodes), n_max, self.n_token), float(self.pad_value), dtype=np.float32)
+        if self.history:
+            built = np.stack(self.history, axis=1)[:, :n_max]
+            out[:, :built.shape[1]] = built
+        return out
+
 def physical_tokens(tokens):
     '''
     Reverse preprocess of model tokens [N, Nnodes, F+Ncontext+1] to physical tokens [N, Nnodes, F+1] for plotting and reconstruction.

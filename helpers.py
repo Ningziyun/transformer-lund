@@ -473,9 +473,10 @@ class jet_stream_dataset(block_stream_dataset):
 
     def __init__(self, file_path, input_format, NConstituents=20, batch_size=256, shuffle=True, add_mask=False,
                  add_conditional=False, preprocess=None, pad_value=None, block_size=None, blocks_per_buffer=None,
-                 buffer_bytes=None, drop_last=False, max_jets=None, num_workers=0):
+                 buffer_bytes=None, drop_last=False, max_jets=None, num_workers=0, feature_keys=None):
         self.input_format=input_format
         self.group, self.keys, default_pad, truncate, self.mask_rule, self.jet_rule = _format_spec(input_format)
+        if feature_keys is not None: self.keys=list(feature_keys) #read only a subset of the format's datasets
         self.pad_value=float(default_pad if pad_value is None else pad_value)
         self.n_features=len(self.keys)
         self.add_mask=add_mask
@@ -569,7 +570,7 @@ class _disk_view:
             self.shape = (dataset.n_jets, dataset.width)
             self.dtype = np.dtype(bool)
         else:
-            self.shape = (dataset.n_jets, 3 if dataset.jet_rule=="ptetaphi" else 5)
+            self.shape = (dataset.n_jets, dataset.read_rows(np.arange(1), need_jet=True)[2].shape[1])
             self.dtype = np.dtype(np.float32)
         self.ndim = len(self.shape)
 
@@ -621,6 +622,11 @@ def get_loader(filename, args, train=True):
     if input_format=="relvec" or input_format=="lundtree":
         add_conditional=True #the jet is needed to reconstruct the constituents
 
+    #The VQ-VAE tokenizer only sees [features..., split] of each Lund-tree node, the context columns follow from the tree
+    feature_keys=None
+    if config_get(args, "codebook_size") and input_format=="lundtree":
+        feature_keys=list(helpers_lundtree.SPLIT_FEATURE_NAMES)+["split"]
+
     batch_size=config_get(args, "batch_size", 0)
     num_workers=config_get(args, "num_workers", 0)
     shuffle=config_get(args, "shuffle", True)
@@ -638,6 +644,7 @@ def get_loader(filename, args, train=True):
         max_jets=config_get(args, "max_jets", None),
         drop_last=train and shuffle,
         num_workers=num_workers,
+        feature_keys=feature_keys,
     )
     return make_loader(dataset, args)
 
@@ -1172,10 +1179,10 @@ def load_checkpoint_args(args, argvs, checkpoint_info=None):
     #Load checkpoint (or use the one passed in)
     checkpoint_info = load_checkpoint(args) if checkpoint_info is None else checkpoint_info
 
-    #Load all the arguments
+    #Load all the arguments, the device is always the local one
     checkpoint_info_args = checkpoint_info.get("args", {})
     for key in vars(args):
-      if key in checkpoint_info_args and not key in ignore_args:
+      if key in checkpoint_info_args and not key in ignore_args and key!="device":
         setattr(args, key, checkpoint_info_args[key])
 
     return checkpoint_info

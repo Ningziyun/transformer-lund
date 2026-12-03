@@ -2,13 +2,16 @@
 Diagnostics for the constituent VQ-VAE tokenizer.
 
 Works on the pre-processed per-constituent features from the helpers datasets (dataset.X,
-dataset.mask, dataset.jet_data) for --input_format 4vec, relvec or ktdr. Two views:
+dataset.mask, dataset.jet_data) for --input_format 4vec, relvec, ktdr or lundtree (per node
+[features..., split], see helpers_lundtree). Two views:
 
   pre-processed space   what the VQ-VAE sees and is trained on
   physical space        helpers.undo_preprocess (+ helpers.make_absolute_constituents for relvec):
                           4vec, relvec   jet pT, mass, width, pT_D closure + mean jet image
                                          (+ constituent mass-shell check for 4vec)
                           ktdr           Lund-plane density (ln 1/dR, ln kt)
+                          lundtree       physical split features (helpers_lundtree.physical_tokens,
+                                         walked along the input tree) + full Lund-plane density
 
 Called at the end of train_vqvae.py, or standalone (settings taken from the checkpoint):
 
@@ -71,6 +74,7 @@ from sklearn.manifold import TSNE
 from umap import UMAP
 
 import helpers  # noqa: E402
+import helpers_lundtree  # noqa: E402
 import models_vqvae  # noqa: E402
 
 # ---------------------------------------------------------------------
@@ -100,6 +104,7 @@ FEATURE_NAMES = {
     "4vec": [r"$E$", r"$p_{x}$", r"$p_{y}$", r"$p_{z}$"],
     "relvec": [r"$p_{t}$ frac", r"$\Delta\eta$", r"$\Delta\phi$"],
     "ktdr": [r"$\ln(k_{t})$", r"$\ln(1/\Delta R)$"],
+    "lundtree": helpers_lundtree.FEATURE_LABELS + ["split"],
 }
 SCALE_FEATURES = (r"$E$", r"$p_{t}$ frac")  # positive, multi-decade: relative residuals and log axes in physical space
 JET_LABELS = {"pt": r"jet $p_T$", "mass": "jet mass", "width": "width", "ptd": r"$p_T^D$"}
@@ -290,17 +295,38 @@ def _jet_observables(p4, jet_idx, J):
     return {"pt": axis["pt"], "mass": axis["mass"], "width": width, "ptd": ptd}, axis
 
 
+def _lundtree_physical(col):
+    """
+    Physical Lund-tree tokens [features..., split] of the input and the reconstruction, and their full Lund-plane
+    [log(kt), log(1/delta_R)] points. The reconstructed features are walked along the INPUT tree (same topology, so the
+    delta_R bounds and node pTs match), the reconstructed split flag is then kept as decoded.
+    """
+    rec = col["X_rec"].copy()
+    rec[..., -1] = col["X_true"][..., -1]
+    P_true, P_rec = helpers_lundtree.physical_tokens(col["X_true"]), helpers_lundtree.physical_tokens(rec)
+    root_pt = col["jet"][:, 0]
+    full_t = helpers_lundtree.lund_graphs(P_true, root_pt)[2]
+    full_r = helpers_lundtree.lund_graphs(P_rec, root_pt)[2]
+    P_rec[..., -1] = col["X_rec"][..., -1]
+    return P_true, P_rec, full_t, full_r
+
+
 def physics_view(col, input_format, preprocess):
-    """Physical-space features, plus jet observables / jet image (4vec, relvec) or Lund plane (ktdr)."""
+    """Physical-space features, plus jet observables / jet image (4vec, relvec) or Lund plane (ktdr, lundtree)."""
     real = ~col["mask"]
-    P_true = _undo(col["X_true"], input_format, preprocess)
-    P_rec = _undo(col["X_rec"], input_format, preprocess)
+    if input_format == "lundtree":
+        P_true, P_rec, lund_t, lund_r = _lundtree_physical(col)
+    else:
+        P_true = _undo(col["X_true"], input_format, preprocess)
+        P_rec = _undo(col["X_rec"], input_format, preprocess)
     phys = {"p_true": P_true[real], "p_rec": P_rec[real], "kind": None}
     J, jidx = col["n_jets"], col["jet_idx"]
 
-    if input_format == "ktdr":
-        x_t, y_t = phys["p_true"][:, 1], phys["p_true"][:, 0]  # ln 1/dR, ln kt
-        x_r, y_r = phys["p_rec"][:, 1], phys["p_rec"][:, 0]
+    if input_format in ("ktdr", "lundtree"):
+        if input_format == "ktdr":  # the primary Lund-plane points themselves, lundtree: every split of the full tree
+            lund_t, lund_r = phys["p_true"], phys["p_rec"]
+        x_t, y_t = lund_t[:, 1], lund_t[:, 0]  # ln 1/dR, ln kt
+        x_r, y_r = lund_r[:, 1], lund_r[:, 0]
         ex = np.linspace(*np.percentile(x_t, [0.2, 99.8]), 31)
         ey = np.linspace(*np.percentile(y_t, [0.2, 99.8]), 31)
         phys.update(kind="lund", img_true=np.histogram2d(x_t, y_t, bins=[ex, ey])[0] / J,
@@ -352,7 +378,7 @@ def _feature_metrics(t, r, names, relative_scale=False):
             out[name] = {"type": "relative", "bias": med - 1, "IQR68": IQR68, "W1": _W1(tj, rj)}
         else:
             res = rj - tj
-            if name == r"$\Delta\phi$":
+            if name in (r"$\Delta\phi$", r"$\varphi$"):
                 res = _wrap_phi(res)
             b, IQR68 = _q68(res)
             out[name] = {"type": "absolute", "bias": b, "IQR68": IQR68, "IQR68_over_std": IQR68 / np.std(tj),
@@ -1237,7 +1263,7 @@ def main():
     #Load the tokenizer, and the data exactly as during training
     model, train_args = models_vqvae.load_tokenizer_checkpoint(args.tokenizer, args.device)
     history = torch.load(args.tokenizer, map_location="cpu").get("training_history")
-    train_args = dict(train_args, shuffle=False)
+    train_args = dict(train_args, shuffle=False, device=args.device)
     dataset = helpers.get_loader(args.data, train_args).dataset
 
     col = collect_from_dataset(model, dataset, n_jets=args.n_jets, device=args.device)

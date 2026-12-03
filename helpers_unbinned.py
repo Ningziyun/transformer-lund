@@ -94,6 +94,7 @@ def build_unbinned_model(args_or_dict, input_shape, cond_shape):
             ff_dim=helpers.as_int(helpers.config_get(args_or_dict,"ff_dim")),
             n_register=helpers.as_int(helpers.config_get(args_or_dict,"registers")),
             pad_value=pad_value,
+            lund_tree=input_format=="lundtree",
         )
     elif architecture=="NF":
         return models_generative.model_normalizing_flow(

@@ -7,8 +7,7 @@ The input is streamed in file order, so row i of the output is jet i of the inpu
 
 Output layout:
     constituents/codes    (n_jets, n_const, n_levels) int32, -1 = padded constituent
-    cond                  (n_jets, 5) float32  [pt, eta, phi, m, N_const], the conditioning used by train_binned.py
-    jet/{Pt,Eta,Phi,M}    (n_jets,) float32, the same jet kinematics as separate columns
+    cond                  (n_jets, J) float32, the jet conditioning of the input loader (dataset.jet_data), used by train_binned.py
     attrs: num_codes, num_levels, n_const, n_features, input_format, tokenizer, source
 """
 
@@ -56,9 +55,7 @@ def encode(args):
         #Make the new output datasets, sized up front (rows are written in file order)
         grp_const = f.create_group("constituents")
         dset_codes = grp_const.create_dataset("codes", shape=(N, C, Q), dtype=np.int32, compression="gzip", chunks=(max(1, min(N, 4096)), C, Q))
-        dset_cond = f.create_dataset("cond", shape=(N, 5), dtype=np.float32)
-        grp_jet = f.create_group("jet")
-        dset_jet = {k: grp_jet.create_dataset(k, shape=(N,), dtype=np.float32) for k in ["Pt","Eta","Phi","M"]}
+        dset_cond = f.create_dataset("cond", shape=(N, dataset.jet_data.shape[1]), dtype=np.float32)
 
         #Encode batch by batch, writing straight into the output file
         with torch.no_grad():
@@ -69,11 +66,8 @@ def encode(args):
                 B = codes.shape[0]
                 dset_codes[offset:offset + B] = codes.cpu().numpy().astype(np.int32)
 
-                #Conditioning [pt, eta, phi, m, N_const], the same vector the original-format loader gives
-                jet_np = jet.cpu().numpy().astype(np.float32)
-                dset_cond[offset:offset + B] = jet_np
-                for i, k in enumerate(["Pt","Eta","Phi","M"]):
-                    dset_jet[k][offset:offset + B] = jet_np[:, i]
+                #Conditioning, the same vector the original-format loader gives
+                dset_cond[offset:offset + B] = jet.cpu().numpy().astype(np.float32)
 
                 #Count the usage, and the feature spread for the round-trip check
                 real = ~mask
