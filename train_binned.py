@@ -60,7 +60,7 @@ def train(model,train_loader,args,training_info):
 
           #backprob
           loss_per_sample.backward()
-      if counting: training_info["flop_per_jet"] = counter.get_total_flops() / X.shape[0]
+      if counting: training_info["flop_per_jet"] = counter.get_total_flops() / codes.shape[0]
 
       # Safety to skip places with exploding gradient
       grad_clip = args.grad_clip if (args.grad_clip and args.grad_clip > 0) else float("inf")
@@ -88,8 +88,8 @@ def train(model,train_loader,args,training_info):
       if loss_per_sample.item()<best_loss: best_loss=loss_per_sample.item()
       epoch_loss += loss.item() #Sum across epoch
       n_samples += sum_w.item()
-      flops += training_info["flop_per_jet"] * X.shape[0]
-      n_total += X.shape[0]
+      flops += training_info["flop_per_jet"] * codes.shape[0]
+      n_total += codes.shape[0]
 
       if args.test and batch>1000: break
 
@@ -277,7 +277,7 @@ if __name__ == "__main__":
     #Store some results in a dictionary
     results={}
     results["model_paramaters"]=modelstats.total_params
-    results["mult_adds"]=modelstats.mult_adds
+    results["mult_adds"]=modelstats.total_mult_adds
     results["trainable_paramaters"]=modelstats.trainable_params
     results["best_epoch"]=training_info["best_epoch"]
     results["best_loss"]=training_info["best_loss"]

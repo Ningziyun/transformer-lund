@@ -6,7 +6,6 @@ from torch import nn
 import torch.nn.functional as F
 from torch.distributions.multivariate_normal import MultivariateNormal
 from torch.optim.lr_scheduler import LambdaLR
-torch.multiprocessing.set_sharing_strategy("file_system")
 from torchviz import make_dot
 
 import normflows as nf
