@@ -165,12 +165,12 @@ class VectorFieldTrans(nn.Module):
         zctr = torch.cat([reg, zctr], dim=1)
 
     #key_pad mask to avoid looking at padded values. True=padded and has dim=[batch_size, seq_len]
+    #A jet without any constituent keeps all its slots unmasked, so its attention stays finite (its output is masked anyway)
+    pad = ~valid & valid.any(dim=1, keepdim=True)
     if self.n_register>0:
-        pad = torch.cat([torch.zeros(z.shape[0], self.n_register, dtype=torch.bool, device=z.device), ~valid], dim=1)
-    else:
-        pad=~valid
+        pad = torch.cat([torch.zeros(z.shape[0], self.n_register, dtype=torch.bool, device=z.device), pad], dim=1)
 
-    if N is None: #FIXME torchsummary causes an error here with all-zero srk_key_padding_mask
+    if not pad.any(): #FIXME torchsummary causes an error here with all-zero srk_key_padding_mask
         zctr = self.encoder(zctr)
     else:
         zctr = self.encoder(zctr, src_key_padding_mask=pad)
@@ -492,7 +492,7 @@ class model_autoregressive_transformer_MDN(model_autoregressive_transformer):
 
       return loss_reg + lambda_bce*loss_bce
     else:
-      return -log_prob.sum() #Sum over all the training sample
+      return -log_prob #[Nbatch,NConst]
 
   def sample_mixture(self, pred, ninputs):
       """Sample one element per batch entry from mixture parameters [Nbatch,Nmix,1+2*Ninput]"""
@@ -853,10 +853,9 @@ class FlowMatching(nn.Module):
         #Get the loss term, masking the others to zero
         se = ((pred - u) ** 2) * valid
 
-        # mean over valid entries per jet (ignoring the masked zero), so jets with many constituents don't dominate
+        # sum over the valid entries of each jet (the masked ones are zero), normalised per constituent in the training loop
         dims = tuple(range(1, se.ndim)) #smart way to decide whether is in [B, n_max*n_feat] or [B, n_max, n_feat] in two setups
-        n_valid = valid.expand_as(se).sum(dim=dims).clamp(min=1)
-        return se.sum(dim=dims) / n_valid
+        return se.sum(dim=dims)
 
     @torch.no_grad()
     def generate(self, batch_size, c=None, valid=None, N=None):
@@ -981,7 +980,7 @@ class model_FM(nn.Module):
             count_loss = F.cross_entropy(Npred, N, reduction="none")  #Number of predictions loss p(N)
 
             #Flow matching loss p(x|c, N)
-            FM_loss=self.fm.loss(x, c, N, valid) #[Nbatch, Nconst*Nfeat]
+            FM_loss=self.fm.loss(x, c, N, valid) #[Nbatch]
 
             return FM_loss.sum()+lambda_ce*count_loss.sum()
         else:
