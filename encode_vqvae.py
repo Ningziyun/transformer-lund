@@ -8,6 +8,8 @@ The input is streamed in file order, so row i of the output is jet i of the inpu
 Output layout:
     constituents/codes    (n_jets, n_const, n_levels) int32, -1 = padded constituent
     cond                  (n_jets, J) float32, the jet conditioning of the input loader (dataset.jet_data), used by train_binned.py
+    constituents/context  (n_jets, n_const, Ncontext) float32, Lund trees only: the context stored with each node
+                          (helpers_lundtree.CONTEXT_NAMES), not encoded by the tokenizer but embedded by VQGPT as token_context
     attrs: num_codes, num_levels, n_const, n_features, input_format, tokenizer, source
 """
 
@@ -19,6 +21,7 @@ import numpy as np
 import torch
 
 import helpers
+import helpers_lundtree
 import models_vqvae
 
 def encode(args):
@@ -51,11 +54,15 @@ def encode(args):
     # ---------------------------------------------------------------------
     # Make the output file
     # ---------------------------------------------------------------------
-    with h5py.File(args.output, "w") as f:
+    lund_tree = training_args["input_format"] == "lundtree"
+    with h5py.File(args.output, "w") as f, h5py.File(args.input, "r") as fin:
         #Make the new output datasets, sized up front (rows are written in file order)
         grp_const = f.create_group("constituents")
         dset_codes = grp_const.create_dataset("codes", shape=(N, C, Q), dtype=np.int32, compression="gzip", chunks=(max(1, min(N, 4096)), C, Q))
         dset_cond = f.create_dataset("cond", shape=(N, dataset.jet_data.shape[1]), dtype=np.float32)
+        if lund_tree:
+            n_token_context = len(helpers_lundtree.CONTEXT_NAMES)
+            dset_token_context = grp_const.create_dataset("context", shape=(N, C, n_token_context), dtype=np.float32, compression="gzip", chunks=(max(1, min(N, 1024)), C, n_token_context))
 
         #Encode batch by batch, writing straight into the output file
         with torch.no_grad():
@@ -68,6 +75,10 @@ def encode(args):
 
                 #Conditioning, the same vector the original-format loader gives
                 dset_cond[offset:offset + B] = jet.cpu().numpy().astype(np.float32)
+
+                #Lund trees: the context of the same rows, straight from the input file (read in file order)
+                if lund_tree:
+                    dset_token_context[offset:offset + B] = np.stack([fin["lund_tree"][k][offset:offset + B, :C] for k in helpers_lundtree.CONTEXT_NAMES], -1)
 
                 #Count the usage, and the feature spread for the round-trip check
                 real = ~mask

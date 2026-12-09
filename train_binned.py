@@ -19,12 +19,12 @@ class NonFiniteLossError(RuntimeError):
 # ---------------------------------------------------------------------
 # Functions for train and test loop
 # ---------------------------------------------------------------------
-def evaluate_loss(model,args,codes,c=None):
+def evaluate_loss(model,args,codes,c=None,token_context=None):
   #Token sequence [BOS] tokens [EOS] [PAD]..., learn p(token_i | tokens_<i, c)
   seq = model.encode_sequence(codes)   # (batch, 1+Nconst*Nlevels+1)
   inputs = seq[:, :-1]                 # all but last, starting with the start token (replaced by c if conditional)
   targets = seq[:, 1:]                 # shifted by one, ends with the EOS
-  logits = model(inputs, c)            # (batch, seq_len, vocab)
+  logits = model(inputs, c, token_context)   # (batch, seq_len, vocab)
 
   w = (targets != model.PAD).float()  #dim=[Nbatch,seq_len], only real tokens + the EOS
   loss = (model.ce_loss(logits, targets)*w).sum()
@@ -44,14 +44,14 @@ def train(model,train_loader,args,training_info):
   for batch, X in enumerate(train_loader):
 
       #input data
-      codes, jet=helpers_binned.format_codes(X, args, device)
+      codes, jet, token_context=helpers_binned.format_codes(X, args, device)
 
       #Count the FLOPs of one real training step (forward+backward), then extrapolate per jet
       counting = training_info["flop_per_jet"] is None
       with (FlopCounterMode(display=False) if counting else contextlib.nullcontext()) as counter:
           #calculate loss across the batch (summed and also seperate averaged value)
           optimizer.zero_grad()
-          loss,sum_w =evaluate_loss(model,args, codes, jet)
+          loss,sum_w =evaluate_loss(model,args, codes, jet, token_context)
           loss_per_sample = loss / sum_w #average the loss across batch (per token)
 
           #safety check
@@ -113,10 +113,10 @@ def test(model, test_loader, args):
     for batch, X in enumerate(test_loader):
 
       #input data
-      codes, jet=helpers_binned.format_codes(X, args, device)
+      codes, jet, token_context=helpers_binned.format_codes(X, args, device)
 
       #calculate loss across the batch (summed, not averaged)
-      loss,sum_w = evaluate_loss(model, args, codes, jet)
+      loss,sum_w = evaluate_loss(model, args, codes, jet, token_context)
 
       #safety check
       if not torch.isfinite(loss):
@@ -159,7 +159,7 @@ if __name__ == "__main__":
     # load the codes
     print(f"Loading training set", flush=True)
     train_loader,test_loader=helpers_binned.get_code_loaders(args)
-    codes_example, jet_example=helpers_binned.format_codes(helpers.first_batch(train_loader), args, device) #without starting a buffer read
+    codes_example, jet_example, token_context_example=helpers_binned.format_codes(helpers.first_batch(train_loader), args, device) #without starting a buffer read
 
     #Shape for later
     X_shape=codes_example.shape
@@ -186,6 +186,8 @@ if __name__ == "__main__":
     input_example={"x": model.encode_sequence(codes_example)[:, :-1]}
     if args.conditional:
         input_example["c"]=jet_example
+    if token_context_example is not None:
+        input_example["token_context"]=token_context_example
     print("Codes shape,",X_shape, "-> token sequence", tuple(input_example["x"].shape), flush=True)
     print(f"Vocabulary {model.n_code_tokens} codes ({model.Q} levels x {model.K}) + EOS", flush=True)
     if args.conditional:

@@ -168,7 +168,7 @@ def main():
     parser.add_argument("--train-file", required=True, help="Path to training .h5")
     parser.add_argument("--test-file", required=True, help="Path to testing .h5")
     parser.add_argument("--input-format", type=str, choices=["ktdr", "4vec", "relvec", "lundtree"], default="relvec", help="What format of inputs we are using")
-    parser.add_argument("--num-constituents", type=int, default=20, help="Number of constituents")
+    parser.add_argument("--num-constituents", type=int, default=100, help="Number of constituents")
     parser.add_argument("--batch-size", type=int, default=2048, help="Batch size in JETS (each batch holds ~batch-size x <N_const> constituents)")
     parser.add_argument("--num-workers", type=int, default=1, help="DataLoader workers")
     parser.add_argument("--shuffle", action="store_true", default=True, help="Shuffle training loader (default: True)")

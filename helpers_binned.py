@@ -20,7 +20,9 @@ class codes_stream_dataset(helpers.block_stream_dataset):
   Token codes written by encode_vqvae.py, streamed from disk like the original-format loaders (helpers.block_stream_dataset):
     codes [n_jets, n_const, n_levels] (-1 = padded constituent), yielded as int64
     cond  [n_jets, J] float32 (same vector as jet_data of the original-format loader), only if add_conditional
-  Each batch is codes, or [codes, cond].
+    context [n_jets, n_const, Ncontext] float32, Lund trees only: the per-token conditioning (token_context), the context stored
+            with each node (helpers_lundtree.CONTEXT_NAMES)
+  Each batch is codes, or [codes, cond], with the token_context appended for Lund trees.
 
   Codes files written before the "cond" dataset existed are read too: the conditioning is then built from
   jet/{Pt,Eta,Phi,M} plus N_const counted from the codes.
@@ -36,25 +38,30 @@ class codes_stream_dataset(helpers.block_stream_dataset):
       self.has_cond="cond" in f
       self.cond_dim=f["cond"].shape[1] if self.has_cond else 5 #older files: [pt, eta, phi, m, N_const], see _read
       has_jet="jet" in f and all(k in f["jet"] for k in ["Pt","Eta","Phi","M"])
+      self.has_token_context="context" in f["constituents"]
+      self.n_token_context=f["constituents"]["context"].shape[2] if self.has_token_context else 0
     if add_conditional and not (self.has_cond or has_jet):
       raise ValueError(f"{file_path} has no 'cond' dataset or jet group: cannot run --conditional")
 
     self.n_const=shape[1]
     self.n_levels=shape[2]
     self._cond_cache=None
-    super(codes_stream_dataset, self).__init__(file_path, shape[0], shape[1]*shape[2]*4, batch_size=batch_size,
+    super(codes_stream_dataset, self).__init__(file_path, shape[0], shape[1]*(shape[2]+self.n_token_context)*4, batch_size=batch_size,
         shuffle=shuffle, block_size=block_size, blocks_per_buffer=blocks_per_buffer, buffer_bytes=buffer_bytes,
         drop_last=drop_last, max_jets=max_jets, num_workers=num_workers, chunk_rows=chunk_rows)
 
   def _read(self, f, blocks, need_cond=None):
-    """(start, stop) row ranges -> codes [n, C, Q] int32, cond [n, cond_dim] float32 or None"""
+    """(start, stop) row ranges -> codes [n, C, Q] int32, cond [n, cond_dim] float32 or None, context [n, C, Ncontext] float32 or None"""
     need_cond = self.add_conditional if need_cond is None else need_cond
     n = sum(e-s for s, e in blocks)
     codes = np.empty((n, self.n_const, self.n_levels), dtype=np.int32)
     cond = np.empty((n, self.cond_dim), dtype=np.float32) if need_cond else None
+    token_context = np.empty((n, self.n_const, self.n_token_context), dtype=np.float32) if self.has_token_context else None
     pos = 0
     for s, e in blocks:
       codes[pos:pos+e-s] = f["constituents"]["codes"][s:e]
+      if token_context is not None:
+        token_context[pos:pos+e-s] = f["constituents"]["context"][s:e]
       if cond is not None:
         if self.has_cond:
           cond[pos:pos+e-s] = f["cond"][s:e]
@@ -63,13 +70,12 @@ class codes_stream_dataset(helpers.block_stream_dataset):
             cond[pos:pos+e-s, j] = f["jet"][k][s:e]
           cond[pos:pos+e-s, 4] = (codes[pos:pos+e-s, :, 0] >= 0).sum(1)
       pos += e-s
-    return codes, cond
+    return codes, cond, token_context
 
-  def _pack_tensors(self, codes, cond):
+  def _pack_tensors(self, codes, cond, token_context):
     codes = codes.long() #embedding lookups need long; stored as int32 in the buffer (half the memory)
-    if self.add_conditional:
-      return [codes, cond]
-    return codes
+    batch = [codes] + ([cond] if self.add_conditional else []) + ([token_context] if token_context is not None else [])
+    return batch if len(batch) > 1 else codes
 
   @property
   def cond(self):
@@ -79,14 +85,14 @@ class codes_stream_dataset(helpers.block_stream_dataset):
         with h5py.File(self.file_path, "r") as f:
           self._cond_cache = np.asarray(f["cond"][:self.n_jets], dtype=np.float32)
       else:
-        self._cond_cache = np.concatenate([c for _, c in self.stream_all(need_cond=True)])
+        self._cond_cache = np.concatenate([c for _, c, _ in self.stream_all(need_cond=True)])
     return self._cond_cache
 
 def get_code_loaders(args):
     #The tokenizer fixes the input format of the codes (needed for the validation loader and format_codes)
     _, tokenizer_args = models_vqvae.load_tokenizer_checkpoint(helpers.config_get(args,"tokenizer"), "cpu")
     if args.input_format!=tokenizer_args["input_format"]:
-        print(f"Setting --input_format {tokenizer_args['input_format']} (from the tokenizer, was {args.input_format})", flush=True)
+        print(f"Setting --input_format {tokenizer_args['input_format']} (was {args.input_format})", flush=True)
         args.input_format=tokenizer_args["input_format"]
         args.preprocess=tokenizer_args.get("preprocess")
         if args.input_format=="4vec" or args.input_format=="relvec": #NOTE preprocessing is applied in the lunddata script
@@ -103,7 +109,7 @@ def get_code_loaders(args):
     #Number of constituents comes from the codes; the validation loader must use the same
     n_const=train_dataset.n_const
     if args.num_constituents!=n_const:
-        print(f"Setting --num-constituents {n_const} (from the codes file, was {args.num_constituents})", flush=True)
+        print(f"Setting --num-constituents {n_const} (was {args.num_constituents})", flush=True)
         args.num_constituents=n_const
 
     #GPU buffer (default on cuda) or CPU batches, same as the original-format loaders
@@ -112,11 +118,12 @@ def get_code_loaders(args):
     return train_loader,test_loader
 
 def format_codes(X, args, device):
-    """codes (and conditioning) to device; same role as format_input for the original-format loaders"""
-    if args.conditional or args.input_format=="relvec":
-        codes, jet = X
-        return codes.to(device), jet.to(device)
-    return X.to(device), None
+    """codes, per-jet conditioning and the per-token conditioning (token_context) of Lund trees to device; same role as format_input for the original-format loaders"""
+    X = list(X) if isinstance(X, (list, tuple)) else [X]
+    codes = X.pop(0).to(device)
+    jet = X.pop(0).to(device) if (args.conditional or args.input_format=="relvec") else None
+    token_context = X.pop(0).to(device) if X else None
+    return codes, jet, token_context
 
 # ---------------------------------------------------------------------
 # Load model
