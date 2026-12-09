@@ -23,15 +23,11 @@ def evaluate_loss(model,args,X,mask=None,c=None):
 
   w=torch.ones(X.shape[0:-1],device=device) #dim=[Nbatch,Nconst]
 
-  #For all flow-based models
-  if args.architecture=="NF" or args.architecture=="Diffusion" or args.architecture=="SDE" or args.architecture=="CNF":
-    w2= w.repeat_interleave(X.shape[-1], dim=-1)
-
   #All the specifics of the loss function for each model
   #Every loss is summed over the features of a constituent and normalised per constituent: per constituent slot
   #without a pad mask (padding is learned as values), per real constituent with one (multi-loss, lundtree)
   if args.architecture=="NF":
-    loss=(model.nll_loss(X)).sum() #can't weight sum, the nll is of the whole jet
+    loss=(model.nll_loss(X)).sum() #the nll is of the whole jet
     return loss,torch.tensor(float(X.shape[0]*X.shape[1]), device=device)
   elif args.architecture=="Diffusion":
     loss=(model.mse_loss(X)*w2).sum()
