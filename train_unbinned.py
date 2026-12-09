@@ -23,14 +23,12 @@ def evaluate_loss(model,args,X,mask=None,c=None):
 
   w=torch.ones(X.shape[0:-1],device=device) #dim=[Nbatch,Nconst]
 
-  #For all flow-based models
-  if args.architecture=="NF" or args.architecture=="Diffusion" or args.architecture=="SDE" or args.architecture=="CNF":
-    w2= w.repeat_interleave(X.shape[-1], dim=-1)
-
   #All the specifics of the loss function for each model
+  #Every loss is summed over the features of a constituent and normalised per constituent: per constituent slot
+  #without a pad mask (padding is learned as values), per real constituent with one (multi-loss, lundtree)
   if args.architecture=="NF":
-    loss=(model.nll_loss(X)).sum() #can't weight sum
-    return loss,torch.tensor(X.shape[-1])
+    loss=(model.nll_loss(X)).sum() #the nll is of the whole jet
+    return loss,torch.tensor(float(X.shape[0]*X.shape[1]), device=device)
   elif args.architecture=="Diffusion":
     loss=(model.mse_loss(X)*w2).sum()
     return loss,w.sum()
@@ -41,9 +39,9 @@ def evaluate_loss(model,args,X,mask=None,c=None):
     loss = (model.nll_loss(X)*w2).sum()
     return loss,w.sum()
   elif args.architecture=="FM":
-    #loss = (model.mse_loss(X,mask)*w2).sum()
     loss=model.mse_loss(X, c, mask)
-    return loss,w.sum()
+    n_const = X.shape[0]*X.shape[1] if mask is None else (~mask).sum()
+    return loss,torch.as_tensor(n_const, dtype=X.dtype, device=device)
 
   #Auto-regressive models
   if args.architecture=="Transformer" or args.architecture=="MDN" or args.architecture=="MDN-tree":
@@ -51,14 +49,17 @@ def evaluate_loss(model,args,X,mask=None,c=None):
     targets = X # the whole f-vector
     pred = model(inputs,c)       # (batch, seq_len-1, feature_dim)
 
-    if args.architecture=="MDN-tree":
-        if mask is None: mask = X[..., -1]==model.pad_value #split flag is -1 only for padding
-        w = w*(~mask).float()  #Normalise by the real (unpadded) nodes, not all the padded slots of the max-length tree
-        loss = (model.nll_loss(pred, targets, mask)*w).sum()
-    elif args.architecture=="MDN":
-        loss = (model.nll_loss(pred, targets, mask)*w).sum()
-    else:
+    if args.architecture=="MDN-tree" and mask is None:
+        mask = X[..., -1]==model.pad_value #split flag is -1 only for padding
+    if args.architecture=="Transformer":
         loss = (model.mse_loss(pred, targets, mask)*w).sum()
+    else:
+        loss = (model.nll_loss(pred, targets, mask)*w).sum()
+
+    #With a pad mask the per-slot losses are already zero on padding (apart from the stop BCE on the first padded slot),
+    #so normalise by the real constituents/nodes only, not all the padded slots
+    if mask is not None:
+        w = w*(~mask).float()
     return loss, w.sum()
 
 def train(model,train_loader,args,training_info):
