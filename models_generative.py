@@ -107,12 +107,11 @@ class Sinusoidal_Time_Embedding(nn.Module):
 
 class VectorFieldTrans(nn.Module):
   """
-  Conditional vector field: dz/dt = f(z, t, c, token_context)
+  Conditional vector field: dz/dt = f(z, t, c)
   z: [B, C, F]
   c: [B, E] per-jet conditioning, already embedded (e.g. jet kinematics plus multiplicity), also given to the registers
-  token_context: [B, C, E] per-token conditioning, already embedded (e.g. the shape of each Lund-tree node)
   """
-  def __init__(self, n_feat, n_max, embed_dim=256, num_heads=2, num_layers=2, ff_dim=512, time_dim=64, n_register=4, positional=False):
+  def __init__(self, n_feat, n_max, embed_dim=256, num_heads=2, num_layers=2, ff_dim=512, time_dim=64, n_register=4):
     super().__init__()
 
     self.n_feat=n_feat
@@ -143,14 +142,7 @@ class VectorFieldTrans(nn.Module):
     if n_register > 0:
         self.registers = nn.Parameter(0.02 * torch.randn(1, n_register, embed_dim))
 
-    # learned position embedding, for sequences whose order carries information (preorder Lund trees). Without it the
-    # encoder is permutation equivariant, which is fine for constituent sets
-    self.positional = positional
-    if positional:
-        self.pos_embed = nn.Parameter(torch.zeros(1, n_max, embed_dim))
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-
-  def forward(self, z, t, c=None, valid=None, token_context=None):
+  def forward(self, z, t, c=None, valid=None):
     tt = t.expand(z.shape[0], 1) #should be on device
     if self.time_dim>1:
         tt = self.time_emb(tt)
@@ -162,10 +154,6 @@ class VectorFieldTrans(nn.Module):
     if valid is None:
         valid = torch.ones(z.shape[0], self.n_max, dtype=torch.bool, device=z.device)
     zctr=self.embed(z) + conds # (batch, seq_len, embed_dim)
-    if token_context is not None:
-        zctr = zctr + token_context
-    if self.positional:
-        zctr = zctr + self.pos_embed
 
     # prepend registers, which also receive g, so they are never masked
     if self.n_register > 0:
@@ -588,6 +576,10 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
 
     return loss_reg + lambda_bce*loss_bce #[B,C]
 
+  def sample_features(self, pred):
+      """Sample the features of the next node from its prediction [Nbatch, ...]"""
+      return self.sample_mixture(pred, self.input_dim)
+
   @torch.no_grad()
   def generate(self, out_dimensions, c=None):
       device = next(self.parameters()).device
@@ -603,8 +595,8 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
             seq = torch.cat([seq, pad], dim=1)
             break
 
-          params,split_logits = self.forward(seq, c)
-          features = self.sample_mixture(params[:,-1], self.input_dim)
+          pred,split_logits = self.forward(seq, c)
+          features = self.sample_features(pred[:,-1])
           split = torch.bernoulli(torch.sigmoid(split_logits[:,-1])).bool()
 
           token = builder.step(features.cpu().numpy(), split.cpu().numpy())
@@ -612,6 +604,62 @@ class model_autoregressive_tree_MDN(model_autoregressive_transformer_MDN):
           seq = torch.cat([seq, token[:,None,:]], dim=1) #append it
 
       return seq[:,1:,:]
+
+class model_autoregressive_tree_FM(model_autoregressive_tree_MDN):
+  """
+  Exactly like the auto-regressive MDN over full Lund trees, but the features of the next node come from a flow matching head
+  instead of a gaussian mixture. The transformer output of each position is the per-node condition of a small vector field
+  dz/dt = f(z, t, h) (VectorFieldNN), trained with the rectified-flow MSE on the splitting nodes and integrated with RK4 for
+  every generated node. Each node is then conditioned on the actual features of all the earlier nodes, its ancestors included.
+  """
+  def __init__(self, input_dim, cond_dim=0, embed_dim=256, num_heads=2, num_layers=2, ff_dim=512, n_register=0, time_dim=32, steps=25, pad_value=-1):
+      config = _init_config(locals())  # constructor arguments: rebuild with build_model()
+      super(model_autoregressive_tree_FM, self).__init__(input_dim, cond_dim, n_mix=1, embed_dim=embed_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, n_register=n_register, pad_value=pad_value)
+      self.config = config  #the parent constructors overwrite it with their own (reduced) arguments
+      self.steps = steps
+
+      #The transformer output is the condition of the flow, the vector field maps it to the velocity of the node features
+      self.deembed = nn.Sequential(nn.Linear(self.embed_dim, self.embed_dim), nn.SiLU(), nn.Linear(self.embed_dim, self.embed_dim))
+      self.vf = VectorFieldNN(self.input_dim, self.embed_dim, hidden_dim=self.ff_dim, time_dim=time_dim)
+      self.register_buffer("time_grid", torch.linspace(0, 1, steps+1))
+
+  def forward(self, x, c=None):
+      #The condition of each next node and the split logits, [Nbatch,Nconst,E] and [Nbatch,Nconst]
+      return model_autoregressive_transformer.forward(self, x, c)
+
+  def mse_loss(self, inputs, targets, pad_mask=None, lambda_bce=1.0):
+    h,split_logits=inputs
+    split=targets[..., -1]
+    if pad_mask is None:
+      pad_mask = split == self.pad_value
+
+    #Rectified flow MSE only for splitting nodes, leaves carry no features
+    s = split == 1
+    x1 = targets[..., :self.input_dim][s]
+    x0 = torch.randn_like(x1)
+    t = torch.rand(x1.shape[0], 1, device=x1.device)
+    pred = self.vf((1-t)*x0 + t*x1, t, h[s])
+    loss_reg = torch.zeros_like(split)
+    loss_reg[s] = ((pred - (x1-x0))**2).sum(dim=-1)
+
+    # BCE for the split flag of every real node
+    loss_fn2 = nn.BCEWithLogitsLoss(reduction='none') #expects logits
+    loss_bce = loss_fn2(split_logits, (split == 1).float()).masked_fill(pad_mask, 0.0)
+
+    return loss_reg + lambda_bce*loss_bce #[B,C]
+
+  def sample_features(self, h):
+      #push forward x_0 to x_1 via RK4 algorith and the learned velocity, conditioned on the node
+      z = torch.randn(h.shape[0], self.input_dim, device=h.device)
+      t = self.time_grid
+      dt = 1/self.steps
+      for k in range(len(t)-1):
+          k1 = self.vf(z, t[k:k+1, None], h)
+          k2 = self.vf(z + 0.5*dt*k1, t[k:k+1, None] + 0.5*dt, h)
+          k3 = self.vf(z + 0.5*dt*k2, t[k:k+1, None] + 0.5*dt, h)
+          k4 = self.vf(z + dt*k3, t[k:k+1, None] + dt, h)
+          z = z + dt*(k1 + 2*k2 + 2*k3 + k4)/6
+      return z
 
 # ---------------------------------------------------------------------
 # CNF (Continous Normalizing Flow)
@@ -763,9 +811,8 @@ class FlowMatching(nn.Module):
     """
     Code running the full flow mathing algorithm
       c              [B, c_dim] per-jet conditioning (summed with the multiplicity N embedding)
-      token_context  [B, n_max, token_context_dim] per-token conditioning, e.g. the shape of each Lund-tree node
     """
-    def __init__(self, n_feat, n_max, c_dim, hidden_dim, time_dim, Nembed_dim, steps, architecture, num_heads, num_layers, ff_dim, n_register, positional=False, token_context_dim=0):
+    def __init__(self, n_feat, n_max, c_dim, hidden_dim, time_dim, Nembed_dim, steps, architecture, num_heads, num_layers, ff_dim, n_register):
         super().__init__()
 
         self.n_feat=n_feat
@@ -777,16 +824,13 @@ class FlowMatching(nn.Module):
 
         #Get the vector field prediction v
         if self.architecture == "mlp":
-            self.vf=VectorFieldNN(z_dim=n_feat*n_max, c_dim=c_dim+Nembed_dim+token_context_dim*n_max, hidden_dim=hidden_dim, time_dim=time_dim)
+            self.vf=VectorFieldNN(z_dim=n_feat*n_max, c_dim=c_dim+Nembed_dim, hidden_dim=hidden_dim, time_dim=time_dim)
             #self.vf=VectorFieldNN(z_dim=n_feat*n_max, c_dim=hidden_dim+Nembed_dim, hidden_dim=hidden_dim, time_dim=time_dim)
         elif self.architecture == "transformer":
             #Will put both the N and c condtioners into same embedding dim as the flow
             if Nembed_dim>0: Nembed_dim=hidden_dim 
             self.cond_embed = nn.Sequential(nn.Linear(c_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
-            self.vf=VectorFieldTrans(n_feat=n_feat, n_max=n_max, embed_dim=hidden_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, time_dim=time_dim, n_register=n_register, positional=positional)
-            #Per-token conditioning (token_context_dim values per token) into the same embedding
-            if token_context_dim>0:
-                self.context_embed = nn.Sequential(nn.Linear(token_context_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
+            self.vf=VectorFieldTrans(n_feat=n_feat, n_max=n_max, embed_dim=hidden_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, time_dim=time_dim, n_register=n_register)
 
         #Set the timegrid
         self.register_buffer("time_grid", torch.linspace(0,1,steps+1))
@@ -796,7 +840,7 @@ class FlowMatching(nn.Module):
             #self.n_emb = nn.Embedding(n_max + 1, Nembed_dim)
             self.n_emb = N_MLP_Embed(n_max, Nembed_dim)
 
-    def _get_conditions_kwargs(self, c, N, valid, token_context=None):
+    def _get_conditions_kwargs(self, c, N, valid):
         conds={}
         if self.architecture == "mlp":
             if self.c_dim>0 and self.Nembed_dim>0:
@@ -805,30 +849,26 @@ class FlowMatching(nn.Module):
                 conds["c"]=self.n_emb(N)
             elif self.c_dim>0:
                 conds["c"]=c
-            if token_context is not None:
-                conds["c"]=torch.cat([conds["c"], token_context.flatten(1)],dim=1) if "c" in conds else token_context.flatten(1)
         if self.architecture == "transformer":
             #The per-jet conditionings (c and the multiplicity N) sum into one embedding
             if self.c_dim>0:
                 conds["c"]=self.cond_embed(c)
             if self.Nembed_dim>0:
                 conds["c"]=conds["c"]+self.n_emb(N) if "c" in conds else self.n_emb(N)
-            if token_context is not None:
-                conds["token_context"]=self.context_embed(token_context)
             conds["valid"]=valid.squeeze(-1).bool() # [B, n_max, 1] -> [B, n_max]
 
         return conds
 
-    def forward(self, x, t, c=None, N=None, valid=None, token_context=None):
+    def forward(self, x, t, c=None, N=None, valid=None):
 
         #Set conditions
-        conds=self._get_conditions_kwargs(c,N,valid,token_context)
+        conds=self._get_conditions_kwargs(c,N,valid)
 
         #Get the vector field at this position, time, and condition
         p_xt=self.vf(x,t,**conds)
         return p_xt
 
-    def loss(self, x1, c=None, N=None, valid=None, token_context=None):
+    def loss(self, x1, c=None, N=None, valid=None):
         device=x1.device
 
         #sample the original gaussian and a random time
@@ -850,7 +890,7 @@ class FlowMatching(nn.Module):
         u=x1-x0
 
         #Get the prediction at time t
-        pred=self.forward(xt,t,c,N,valid,token_context)
+        pred=self.forward(xt,t,c,N,valid)
 
         #Get the loss term, masking the others to zero
         se = ((pred - u) ** 2) * valid
@@ -860,7 +900,7 @@ class FlowMatching(nn.Module):
         return se.sum(dim=dims)
 
     @torch.no_grad()
-    def generate(self, batch_size, c=None, valid=None, N=None, token_context=None):
+    def generate(self, batch_size, c=None, valid=None, N=None):
         device=next(self.parameters()).device
 
         #Get the intial x_0 distribution
@@ -873,7 +913,7 @@ class FlowMatching(nn.Module):
         t=self.time_grid.to(device)
 
         #make the condtions and embeddings
-        conds=self._get_conditions_kwargs(c,N,valid,token_context)
+        conds=self._get_conditions_kwargs(c,N,valid)
 
         #push forward x_0 to x_1 via RK4 algorith and the learned velocity
         dt=1/self.steps
@@ -887,61 +927,6 @@ class FlowMatching(nn.Module):
 
         return x * valid
 
-class model_tree_shape(nn.Module):
-    """
-    Auto-regressive model of the shape of a Lund tree, p(shape|c) = prod_i p(split_i | split_<i, c). The shape of a node is
-    [split, log1p_depth, is_soft_child] (SHAPE_DIM), where the depth and softness are the first two context columns and follow from
-    the earlier split flags alone. The input token of node i is [split flag of node i-1, log1p_depth, is_soft_child of node i]
-    (the root starts from zeros). Generation follows the tree grammar with a helpers_lundtree.TreeBuilder.
-    """
-    SHAPE_DIM = 3
-
-    def __init__(self, cond_dim=0, embed_dim=128, num_heads=2, num_layers=2, ff_dim=256):
-        super().__init__()
-        self.cond_dim=cond_dim
-
-        #Same blocks as the auto-regressive transformer, with additive conditioning
-        self.embed = nn.Sequential(nn.Linear(self.SHAPE_DIM, embed_dim), nn.SiLU(), nn.Linear(embed_dim, embed_dim))
-        if cond_dim>0:
-            self.cond_embed = nn.Sequential(nn.Linear(cond_dim, embed_dim), nn.SiLU(), nn.Linear(embed_dim, embed_dim))
-        encoder_layer=nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads, dim_feedforward=ff_dim, dropout=0.1, batch_first=True)
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers, enable_nested_tensor=False)
-        self.split_head = nn.Sequential(nn.Linear(embed_dim, embed_dim), nn.SiLU(), nn.Linear(embed_dim, 1))
-
-    @staticmethod
-    def shape_inputs(shape):
-        """node shapes [B, L, 3] = [split, log1p_depth, is_soft_child] -> inputs [split of the previous node, log1p_depth, is_soft_child]"""
-        previous = F.pad(shape[:, :-1, :1], (0, 0, 1, 0))
-        return torch.cat([previous, shape[..., 1:]], dim=-1)
-
-    def forward(self, x, c=None):
-        h = self.embed(x)
-        if self.cond_dim>0:
-            h = h + self.cond_embed(c).unsqueeze(1)
-        causal_mask = torch.triu(torch.ones(x.shape[1], x.shape[1], device=x.device), diagonal=1).bool()
-        return self.split_head(self.encoder(h, mask=causal_mask)).squeeze(-1) #split logits [B, L]
-
-    def bce_loss(self, shape, c=None, pad_mask=None):
-        """BCE of the split flags averaged over the real nodes of each tree [B]"""
-        logits = self.forward(self.shape_inputs(shape), c)
-        bce = F.binary_cross_entropy_with_logits(logits, (shape[..., 0] == 1).float(), reduction="none").masked_fill(pad_mask, 0.0)
-        return bce.sum(dim=-1) / (~pad_mask).sum(dim=-1).clamp(min=1)
-
-    @torch.no_grad()
-    def generate(self, n, n_max, c=None, pad_value=-1):
-        """Sample n tree shapes -> model tokens [n, n_max, F+Ncontext+1] with zero features (only the depth and softness of the context are meaningful)"""
-        device = next(self.parameters()).device
-        nfeat = len(helpers_lundtree.SPLIT_FEATURE_NAMES)
-        builder = helpers_lundtree.TreeBuilder(n, n_max, pad_value)
-        x = torch.zeros(n, 1, self.SHAPE_DIM, device=device) #the root: depth 0 on the hard branch
-        for _ in range(n_max):
-            if builder.done():
-                break
-            split = torch.bernoulli(torch.sigmoid(self.forward(x, c)[:, -1])).bool()
-            token = torch.as_tensor(builder.step(np.zeros((n, nfeat)), split.cpu().numpy()), dtype=x.dtype, device=device)
-            x = torch.cat([x, torch.cat([token[:, -1:], token[:, nfeat:nfeat+2]], dim=-1)[:, None]], dim=1) #this split, the next node's depth and softness
-        return builder.tokens(n_max)
-
 class model_FM(nn.Module):
     """
     Flow matching model using rectified linear flows.
@@ -950,14 +935,8 @@ class model_FM(nn.Module):
     for intermediate t and train for intermediate time as well. The flow is then u=x_1-x_0 (which is time and intermediate x independent!)
 
     Wrapper around the full FlowMatching class right now, layer of abstraction if want to add conditoning later
-
-    With lund_tree the inputs are full Lund-tree tokens [features..., context..., split] (see helpers_lundtree). The tree shape
-    replaces the multiplicity: p(x, shape|c) = p(shape|c) p(x|shape, c), with p(shape|c) the auto-regressive model_tree_shape over
-    the split flags. The flow learns the node features conditioned per node on its shape [split, log1p_depth, is_soft_child], and the
-    transformer gets a position embedding since the preorder matters. Generation samples the shape, then the features, and
-    rebuilds the tokens with a helpers_lundtree.TreeBuilder, which also recomputes the context.
     """
-    def __init__(self, input_shape, cond_shape, hidden_dim=128, time_dim=64, Nembed_dim=16, steps=50, multi_loss=False, pad_value=-1, architecture="mlp", num_heads=2, num_layers=2, ff_dim=512, n_register=4, lund_tree=False):
+    def __init__(self, input_shape, cond_shape, hidden_dim=128, time_dim=64, Nembed_dim=16, steps=50, multi_loss=False, pad_value=-1, architecture="mlp", num_heads=2, num_layers=2, ff_dim=512, n_register=4):
         config = _init_config(locals())  # constructor arguments: rebuild with build_model()
         super().__init__()
         self.config = config
@@ -969,16 +948,8 @@ class model_FM(nn.Module):
         self.multi_loss=multi_loss
         self.fitted=False
         self.architecture=architecture
-        self.lund_tree=lund_tree
 
-        if self.lund_tree:
-            self.n_feat=len(helpers_lundtree.SPLIT_FEATURE_NAMES) #the flow learns the node features, the context follows from the tree
-            self.multi_loss=multi_loss=True #the number of nodes varies per tree
-
-            # p(shape|c): the tree shape replaces p(N) (and fixes N), its per-node [split, log1p_depth, is_soft_child] condition the flow
-            self.shape_model = model_tree_shape(cond_dim=self.c_dim, embed_dim=hidden_dim, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim)
-            Nembed_dim=0
-        elif self.multi_loss:
+        if self.multi_loss:
             # p(N): learn multiplicity via a categorical paramater from N = 0 ... n_max . Can also make it conditional p(N|c) if N vary across class and pt
             if self.c_dim > 0:
                 self.count_head = nn.Sequential(nn.Linear(self.c_dim, 128), nn.SiLU(), nn.Linear(128, 128), nn.SiLU(), nn.Linear(128, self.n_max + 1),)
@@ -988,7 +959,7 @@ class model_FM(nn.Module):
             Nembed_dim=0
 
         #NOTE: in MLP setup input is dimension # [B, Nconst*Nfeat] while in transformer # [B, Nconst, Nfeat]
-        self.fm=FlowMatching(n_feat=self.n_feat, n_max=self.n_max, c_dim=self.c_dim, hidden_dim=hidden_dim, time_dim=time_dim, Nembed_dim=Nembed_dim, steps=steps, architecture=self.architecture, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, n_register=n_register, positional=self.lund_tree, token_context_dim=model_tree_shape.SHAPE_DIM if self.lund_tree else 0) # learn density estimation p(X|c) or p(x|N,c) depeding if Nembed_dim provided,
+        self.fm=FlowMatching(n_feat=self.n_feat, n_max=self.n_max, c_dim=self.c_dim, hidden_dim=hidden_dim, time_dim=time_dim, Nembed_dim=Nembed_dim, steps=steps, architecture=self.architecture, num_heads=num_heads, num_layers=num_layers, ff_dim=ff_dim, n_register=n_register) # learn density estimation p(X|c) or p(x|N,c) depeding if Nembed_dim provided,
 
     def _count_logits(self, c, B):
         if self.c_dim > 0:
@@ -1008,18 +979,6 @@ class model_FM(nn.Module):
             return valid_c.repeat_interleave(self.n_feat, dim=1)   # [B, n_max*n_feat]
         return valid_c[:, :, None]                                  # [B, n_max, 1]
 
-    def _flow_inputs(self, x, pad_mask=None):
-        """
-        Lund trees: the node features, the pad mask from the split flag, and the shape of each node [split, log1p_depth, is_soft_child].
-        The context of node i is stored with node i-1, so it is shifted by one (the root is at depth 0 on the hard branch).
-        """
-        if not self.lund_tree:
-            return x, pad_mask, None
-        if pad_mask is None:
-            pad_mask = x[..., -1] == self.pad_value
-        depth_soft = F.pad(x[:, :-1, self.n_feat:self.n_feat+2], (0, 0, 1, 0))
-        return x[..., :self.n_feat].contiguous(), pad_mask, torch.cat([x[..., -1:], depth_soft], dim=-1)
-
     @torch.no_grad()
     def fit_count_prior(self, N_train, smoothing=0.0, freeze=False):
         """
@@ -1031,7 +990,6 @@ class model_FM(nn.Module):
         self.fitted=True
 
     def forward(self, x, c=None, pad_mask=None):
-        x, pad_mask, shape = self._flow_inputs(x, pad_mask)
         if self.architecture=="mlp":
             x=x.view(x.shape[0], -1)
         t=torch.zeros(x.shape[0], 1, device=x.device, dtype=x.dtype)
@@ -1045,10 +1003,9 @@ class model_FM(nn.Module):
             N = None
         valid = self._expand_valid(valid)
 
-        return self.fm(x, t, c, N, valid, shape)
+        return self.fm(x, t, c, N, valid)
 
     def mse_loss(self, x, c=None, pad_mask=None, lambda_ce=1.0):
-        x, pad_mask, shape = self._flow_inputs(x, pad_mask)
         if self.architecture=="mlp":
             x=x.view(x.shape[0], -1)
 
@@ -1060,15 +1017,12 @@ class model_FM(nn.Module):
             #if not self.fitted: self.fit_count_prior(N)
             valid = self._expand_valid(valid)
 
-            #Number of predictions loss p(N), for Lund trees the tree shape p(shape|c)
-            if self.lund_tree:
-                count_loss = self.shape_model.bce_loss(shape, c, pad_mask)
-            else:
-                Npred=self._count_logits(c, x.shape[0])
-                count_loss = F.cross_entropy(Npred, N, reduction="none")  #Number of predictions loss p(N)
+            #Number of predictions loss p(N)
+            Npred=self._count_logits(c, x.shape[0])
+            count_loss = F.cross_entropy(Npred, N, reduction="none")
 
-            #Flow matching loss p(x|c, N) or p(x|c, shape)
-            FM_loss=self.fm.loss(x, c, N, valid, shape) #[Nbatch]
+            #Flow matching loss p(x|c, N)
+            FM_loss=self.fm.loss(x, c, N, valid) #[Nbatch]
 
             return FM_loss.sum()+lambda_ce*count_loss.sum()
         else:
@@ -1079,21 +1033,6 @@ class model_FM(nn.Module):
 
     @torch.no_grad()
     def generate(self, out_dimensions, c=None):
-
-        if self.lund_tree:
-            #Sample the tree shape, then the node features conditioned on it, and rebuild the tokens with their context
-            device = next(self.parameters()).device
-            shape_tokens = torch.as_tensor(self.shape_model.generate(out_dimensions[0], self.n_max, c, self.pad_value), device=device)
-            _, pad_mask, shape = self._flow_inputs(shape_tokens)
-            N = (~pad_mask).sum(dim=-1)
-            valid = self._expand_valid((~pad_mask).float()).int()
-            samples = self.fm.generate(out_dimensions[0], c, valid, N, shape)
-            samples = samples.reshape(out_dimensions[0], self.n_max, self.n_feat).cpu().numpy()
-            split = (shape[..., 0] == 1).cpu().numpy()
-            builder = helpers_lundtree.TreeBuilder(len(samples), N.cpu().numpy(), self.pad_value)
-            for index in range(self.n_max):
-                builder.step(samples[:, index], split[:, index])
-            return torch.as_tensor(builder.tokens(self.n_max), device=device).view(out_dimensions)
 
         if self.multi_loss:
 
@@ -1954,6 +1893,7 @@ def build_model(architecture, config):
         "Transformer": model_autoregressive_transformer,
         "MDN": model_autoregressive_transformer_MDN,
         "MDN-tree":model_autoregressive_tree_MDN,
+        "FM-tree":model_autoregressive_tree_FM,
         "CNF": model_CNF,
         "FM": model_FM,
         "NF": model_normalizing_flow,
@@ -1961,4 +1901,6 @@ def build_model(architecture, config):
         "SDE": model_score_SDE,
         "VQGPT": model_gpt_transformer,
     }
+    if architecture=="FM":
+        config = {key: value for key, value in config.items() if key!="lund_tree"} #Lund trees are FM-tree, not an FM option
     return architectures_dict[architecture](**config)

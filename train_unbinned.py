@@ -30,13 +30,13 @@ def evaluate_loss(model,args,X,mask=None,c=None):
     loss=(model.nll_loss(X)).sum() #the nll is of the whole jet
     return loss,torch.tensor(float(X.shape[0]*X.shape[1]), device=device)
   elif args.architecture=="Diffusion":
-    loss=(model.mse_loss(X)*w2).sum()
+    loss=(model.mse_loss(X)*w).sum()
     return loss,w.sum()
   elif args.architecture=="SDE":
-    loss=(model.mse_loss(X)*w2).sum()
+    loss=(model.mse_loss(X)*w).sum()
     return loss,w.sum()
   elif args.architecture=="CNF":
-    loss = (model.nll_loss(X)*w2).sum()
+    loss = (model.nll_loss(X)*w).sum()
     return loss,w.sum()
   elif args.architecture=="FM":
     loss=model.mse_loss(X, c, mask)
@@ -44,14 +44,14 @@ def evaluate_loss(model,args,X,mask=None,c=None):
     return loss,torch.as_tensor(n_const, dtype=X.dtype, device=device)
 
   #Auto-regressive models
-  if args.architecture=="Transformer" or args.architecture=="MDN" or args.architecture=="MDN-tree":
+  if args.architecture=="Transformer" or args.architecture=="MDN" or args.architecture=="MDN-tree" or args.architecture=="FM-tree":
     inputs = F.pad(input=X[:, :-1, :], pad=(0,0,1,0), mode='constant', value=0) #X[:, :-1, :]   # all but last, with a 0 start token at front #pad=pad(left, right, top, bottom))
     targets = X # the whole f-vector
     pred = model(inputs,c)       # (batch, seq_len-1, feature_dim)
 
-    if args.architecture=="MDN-tree" and mask is None:
+    if (args.architecture=="MDN-tree" or args.architecture=="FM-tree") and mask is None:
         mask = X[..., -1]==model.pad_value #split flag is -1 only for padding
-    if args.architecture=="Transformer":
+    if args.architecture=="Transformer" or args.architecture=="FM-tree":
         loss = (model.mse_loss(pred, targets, mask)*w).sum()
     else:
         loss = (model.nll_loss(pred, targets, mask)*w).sum()
@@ -197,7 +197,7 @@ if __name__ == "__main__":
     if args.conditional:
         cond_shape=jet_example.shape
         input_example["c"]=jet_example
-    autoregressive = args.architecture in ("Transformer", "MDN", "MDN-tree")
+    autoregressive = args.architecture in ("Transformer", "MDN", "MDN-tree", "FM-tree")
     if args.multi_loss and not autoregressive:
         input_example["pad_mask"]=mask_example
     if args.multi_loss:

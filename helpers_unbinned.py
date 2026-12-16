@@ -79,7 +79,22 @@ def build_unbinned_model(args_or_dict, input_shape, cond_shape):
             steps=helpers.as_int(helpers.config_get(args_or_dict,"cnf_steps")),
             time_dim=helpers.as_int(helpers.config_get(args_or_dict,"time_dim")),
         )
+    elif architecture=="FM-tree":
+        return models_generative.model_autoregressive_tree_FM(
+            input_dim=input_shape[2],
+            cond_dim=cond_shape[-1],
+            embed_dim=helpers.as_int(helpers.config_get(args_or_dict,"embed_dim")),
+            num_heads=helpers.as_int(helpers.config_get(args_or_dict,"num_heads")),
+            num_layers=helpers.as_int(helpers.config_get(args_or_dict,"num_layers")),
+            ff_dim=helpers.as_int(helpers.config_get(args_or_dict,"ff_dim")),
+            n_register=helpers.as_int(helpers.config_get(args_or_dict,"registers"), 0),
+            time_dim=helpers.as_int(helpers.config_get(args_or_dict,"time_dim")),
+            steps=helpers.as_int(helpers.config_get(args_or_dict,"fm_steps")),
+            pad_value=pad_value,
+        )
     elif architecture=="FM":
+        if input_format=="lundtree":
+            raise ValueError("Lund trees are generated auto-regressively, use --architecture FM-tree")
         return models_generative.model_FM(
             input_shape=input_shape,
             cond_shape=cond_shape,
@@ -94,7 +109,6 @@ def build_unbinned_model(args_or_dict, input_shape, cond_shape):
             ff_dim=helpers.as_int(helpers.config_get(args_or_dict,"ff_dim")),
             n_register=helpers.as_int(helpers.config_get(args_or_dict,"registers")),
             pad_value=pad_value,
-            lund_tree=input_format=="lundtree",
         )
     elif architecture=="NF":
         return models_generative.model_normalizing_flow(
@@ -151,7 +165,7 @@ def parse_input():
     parser.add_argument("--test-file", help="Path to testing .h5")
 
     # Architectures
-    parser.add_argument("--architecture","-a",type=str, choices=["Transformer","MDN","MDN-tree","NF","CNF","Diffusion","SDE","FM"], help="Architecture to run")
+    parser.add_argument("--architecture","-a",type=str, choices=["Transformer","MDN","MDN-tree","NF","CNF","Diffusion","SDE","FM","FM-tree"], help="Architecture to run")
     parser.add_argument("--multi-loss", action="store_true", default=False, help="Use multile objective loss (default: False)")
     parser.add_argument("--conditional", action="store_true", default=False, help="Add conditional information (default: False)")
     parser.add_argument("--registers", type=int, default=0, help="Number of registers for transformers (default:0)")
