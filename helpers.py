@@ -1315,7 +1315,7 @@ def common_training_args(parser):
     parser.add_argument("--test", action="store_true", default=False, help="Setup with reduced training size for easy debugging/testing")
 
     # plotting options
-    parser.add_argument("--validation-size",type=int, default=10000, help="How many images to generate and make plots for")
+    parser.add_argument("--validation-size",type=int, default=100000, help="How many images to generate and make plots for")
     parser.add_argument("--validation-samples", type=str, default=None, help="NPZ file to write/use that stores the numpy arrays for the validation")
     parser.add_argument("--hist2d-xrange", type=float, nargs=2, default=[-1,10], help="2D Lund histogram x range: xmin xmax",)
     parser.add_argument("--hist2d-yrange", type=float, nargs=2, default=[-5,7], help="2D Lund histogram y range: ymin ymax",)

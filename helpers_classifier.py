@@ -183,20 +183,22 @@ def c2st(inputs, args, results=None, labels=["original","generated"], out_dir=".
       model = model_classifier(data["train"][0].shape[1]).to(device)
 
       #Reuse the stored classifier if it matches, otherwise train and save it
+      C2ST_SPLITS = {"fit": "train", "early_stopping": "val", "evaluate": "test"}
       saved = helpers.load_torchpickle(path) if os.path.exists(path) and not getattr(args, "c2st_retrain", False) else None
-      if saved is not None and saved["model_config"] == model.config:
+      data_info = {"splits": C2ST_SPLITS, "sizes": {key: len(y) for key, (_, y) in data.items()}}
+      if saved is not None and saved["model_config"] == model.config and saved.get("data_info") == data_info:
           print(f"Reusing C2ST classifier {path}", flush=True)
           model.load_state_dict(saved["model_state_dict"])
           history = saved["history"]
       else:
           model.mean.copy_(data["train"][0].mean(dim=0).to(device))
           model.std.copy_(data["train"][0].std(dim=0).clamp_min(1e-6).to(device))
-          history = train_classifier(model, loaders["test"], loaders["val"], epochs=getattr(args, "c2st_epochs", 20))
-          helpers.save_torchpickle({"model_config": model.config, "model_state_dict": model.state_dict(), "history": history}, path)
+          history = train_classifier(model, loaders[C2ST_SPLITS["fit"]], loaders[C2ST_SPLITS["early_stopping"]], epochs=getattr(args, "c2st_epochs", 20))
+          helpers.save_torchpickle({"model_config": model.config, "model_state_dict": model.state_dict(), "history": history, "data_info": data_info}, path)
           print(f"Saved C2ST classifier to {path}", flush=True)
 
       #Evaluate on the held-out test split
-      logits, y = predict(model, loaders["val"])
+      logits, y = predict(model, loaders[C2ST_SPLITS["evaluate"]])
       scores, y = torch.sigmoid(logits).cpu().numpy(), y.cpu().numpy()
       metrics = c2st_metrics(scores, y)
       print(f"{labels[ic+1]} {name}_c2st", " ".join(f"{key} {value:.4g}" for key, value in metrics.items()), flush=True)

@@ -298,7 +298,9 @@ if __name__ == "__main__":
 
     #Make validation plots against the ORIGINAL validation file, same as for the other architectures
     print(f"Loading original-format validation set {args.val_file}", flush=True)
-    val_loader=helpers.get_loader(args.val_file, args, train=False)
+    val_args=dict(vars(args))
+    if args.max_jets is not None: val_args["max_jets"]=max(args.max_jets,args.validation_size) #--max-jets must not shrink the validation sample
+    val_loader=helpers.get_loader(args.val_file, val_args, train=False)
     if training_info["stopped_nonfinite"]:
       print("Training stopped on a non-finite value; final generated validation plots will be marked unavailable.", flush=True)
       helpers_plotting.validate_unbinned_models([model], val_loader, args, results=results, labels=["target", "generated"], unavailable_model_reasons=["training stopped on nan/inf loss or parameters"],)

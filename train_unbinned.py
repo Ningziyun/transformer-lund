@@ -335,7 +335,7 @@ if __name__ == "__main__":
 
     #Make validation plots, may need to load-in more validation samples if requested
     if args.max_jets is not None and args.max_jets<args.validation_size:
-        val_args=dict(max_jets=args.validation_size,**args)
+        val_args=dict(vars(args),max_jets=args.validation_size)
         val_loader=helpers.get_loader(args.test_file, val_args, False)
     else:
         val_loader=test_loader

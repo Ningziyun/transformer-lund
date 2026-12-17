@@ -1015,7 +1015,7 @@ def generate_validation_samples(models, test_loader, args, results=None, unavail
       active_models = [True for _ in models]
       unavailable_reasons = [None for _ in models]
 
-      max_events = min( args.validation_size, len(test_loader.dataset))
+      max_events = min( args.validation_size, test_loader.dataset.n_jets)
 
       # ---------------------------------------------------------------------
       # Sanity checks
@@ -1040,18 +1040,19 @@ def generate_validation_samples(models, test_loader, args, results=None, unavail
       # Loop over epochs and generate
       # ---------------------------------------------------------------------
       printed_example = False
+      on_cuda = str(device).startswith("cuda")
+      generate_time = [0.0 for _ in models] #seconds spent in model.generate
+      generate_N = [0 for _ in models] #jets generated in that time
       starttime=time.time()
       write_idx = 0
-      Nimages = 0
       for batch, X in enumerate(test_loader):
+        if write_idx >= max_events:
+            break
+
         #input data
         X, mask, jet=helpers.format_input(X, **helpers.format_input_args(args))
 
         batch_size = X.shape[0]
-        Nimages+=X.shape[0]
-        if write_idx >= max_events:
-            break
-
         original_seq=X.detach().cpu()
 
         # Allocate original storage after first batch
@@ -1073,9 +1074,14 @@ def generate_validation_samples(models, test_loader, args, results=None, unavail
           model.to(device)
           model.eval()
 
-          #Generate the image
+          #Generate the image, the GPU runs asynchronously so wait for it before reading the clock
           try:
+              if on_cuda: torch.cuda.synchronize(device)
+              starttime_generate=time.time()
               generated_seq = model.generate(out_dimensions=X.shape, c=jet) if args.conditional else model.generate(out_dimensions=X.shape)
+              if on_cuda: torch.cuda.synchronize(device)
+              generate_time[imodel] += time.time()-starttime_generate
+              generate_N[imodel] += batch_size
 
           except (RuntimeError, ValueError) as err: #ValueError: e.g. VQGPT feature/conditioning mismatch with the tokenizer
             reason = f"generation failed: {err}"
@@ -1104,12 +1110,8 @@ def generate_validation_samples(models, test_loader, args, results=None, unavail
             print("Input example")
             print(original[0])
             print("Generate example")
-            starttime_single=time.time()
             print(generated[imodel][0])
-            single_image_time=(time.time()-starttime_single)*1000
-            print("Took %.2e ms to generate 1 image"%(single_image_time), flush=True)
             printed_example = True
-            if results: results["single_image_time"]=single_image_time
 
           #save some memory quicker between CUDA/pytorch
           del generated_seq
@@ -1118,9 +1120,16 @@ def generate_validation_samples(models, test_loader, args, results=None, unavail
         write_idx = end_idx
 
       full_image_time=(time.time()-starttime)/60
-      print("Took %.2f min to generate %i images"%(full_image_time,Nimages), flush=True) 
+      print("Took %.2f min to load and generate %i images"%(full_image_time,write_idx), flush=True)
       if results: results["full_image_time"]=full_image_time
-      if results: results["validate_N"]=Nimages
+      if results: results["validate_N"]=write_idx
+
+      #Time of model.generate per jet [ms], amortised over batches of args.batch_size jets. results is the one of the first model
+      for imodel, (seconds, N) in enumerate(zip(generate_time, generate_N)):
+        if N==0: continue
+        single_image_time=1000*seconds/N
+        print("Model %i took %.2e ms per image (batches of %i)"%(imodel,single_image_time,args.batch_size), flush=True)
+        if results and imodel==0: results["single_image_time"]=single_image_time
 
       if original is None:
           raise ValueError("No validation batches were plotted")
