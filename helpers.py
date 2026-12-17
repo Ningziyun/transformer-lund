@@ -155,6 +155,20 @@ def make_absolute_constituents(relative_vec, jet_vec):
 
     return np.stack([E, px, py, pz], axis=-1)
 
+def make_constituents(X, jets, input_format, preprocess=None):
+    '''
+    Constituent 4-vectors [Njet, Nconst, 4] of model-format tensors with the [Njet, J] jets (pt, eta, phi, ...), padded with -1
+    '''
+    if preprocess: X = undo_preprocess(X, input_format, preprocess)
+    if input_format=="relvec":
+        return torch.from_numpy(make_absolute_constituents(X.numpy(), jets.numpy()))
+    elif input_format=="lundtree":
+        tokens = helpers_lundtree.physical_tokens(X.numpy())
+        return torch.from_numpy(helpers_lundtree.tokens_to_constituents(tokens, X.shape[1]//2 + 1, jets.numpy())[0])
+    elif input_format=="4vec":
+        return X
+    raise ValueError(f"{input_format} jets can't be converted to constituents")
+
 def jet_PtEtaPhiM(jet):
     """(.., 4) E,px,py,pz -> pt, eta, phi, m, E"""
     E, px, py, pz = np.split(jet,4,-1)

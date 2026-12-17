@@ -37,7 +37,8 @@ if __name__ == "__main__":
     for filename in args.inputs:
         results.append(import_results(filename))
 
-    #Plot results
+    '''
+    #Plot results in bash table
     print("\n")
     string=""
     for metric in args.metrics:
@@ -55,4 +56,30 @@ if __name__ == "__main__":
         string+=" |"
         print(string)
     print("\n")
-        
+    '''
+
+    #Plot results in latex table
+    print("\n")
+    string="\\begin{tabular}{l"
+    for metric in range(len(args.metrics)-1):
+        string+="|c"
+    string+="}"
+    print(string)
+
+    string=f"%10s"%args.metrics[0].replace("_","\_")
+    for metric in args.metrics[1:]:
+        string+=f" & %15s"%metric.replace("_","\_")
+    string+=" \\\\"
+    print(string)
+    print("\\midrule")
+    for result in results:
+        string=f"%10s"%result[args.metrics[0]]
+        for metric in args.metrics[1:]:
+            if not metric in result:
+                string+=f" & %15s"%"-"
+            else:
+                string+=f" & %15s"%result[metric]
+        string+=" \\\\"
+        print(string)
+    print("\end{tabular}")
+

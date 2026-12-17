@@ -1,13 +1,13 @@
 import os
 import math
 import numpy as np
-import matplotlib.pyplot as plt
 
 import torch
 from torch import nn
 import torch.nn.functional as F
 
 import helpers
+from helpers_style import LINESTYLES, get_label, safe_name, make_pads, add_legend, save_fig
 
 '''
 Classifier two-sample test (C2ST): a small MLP learns to separate two samples of [N, Ndim] rows (label 0 = original,
@@ -120,42 +120,45 @@ def c2st_metrics(scores, labels):
 # ---------------------------------------------------------------------
 # Debug plots
 # ---------------------------------------------------------------------
-def c2st_plot(history, scores, labels, metrics, sample_labels=["original","generated"], out_dir="./Plots/", name="projection"):
-  '''Loss curves, test-score distributions and ROC curve of one classifier'''
-  fig, axs = plt.subplots(1, 3, figsize=(15.0, 4.5), constrained_layout=True)
+def c2st_plot(classifiers, sample_labels=["original","generated"], out_dir="./Plots/", name="projection"):
+  '''Loss curves, test-score distributions and ROC curve of the (history, scores, labels, metrics) classifier of each generated sample'''
+  fig, axs, _ = make_pads(3)
+  single = len(classifiers)==1
 
-  #Loss vs epoch
-  epochs = range(1, len(history["train_loss"]) + 1)
-  axs[0].plot(epochs, history["train_loss"], marker="o", label="Train")
-  axs[0].plot(epochs, history["val_loss"], marker="o", label="Validation")
-  axs[0].axhline(math.log(2), color="grey", linestyle="--", lw=0.8, label="ln2 (random guess)")
-  axs[0].set_xlabel("Epoch")
-  axs[0].set_ylabel("BCE loss")
-  axs[0].legend()
+  for ic, (history, scores, labels, metrics) in enumerate(classifiers):
+      color, linestyle, label = f"C{ic+1}", LINESTYLES[(ic+1) % len(LINESTYLES)], sample_labels[ic+1]
 
-  #Classifier score per sample, flat at 0.5 if the samples agree
-  for jj, linestyle in enumerate(["-", "--"]):
-      axs[1].hist(scores[labels == jj], bins=50, range=(0, 1), histtype="step", linestyle=linestyle, label=sample_labels[jj])
+      #Loss vs epoch
+      epochs = range(1, len(history["train_loss"]) + 1)
+      axs[0].plot(epochs, history["train_loss"], marker="o", color=color, label="Train" if single else label)
+      axs[0].plot(epochs, history["val_loss"], marker="o", color=color, linestyle="--", label="Validation" if single else None)
+
+      #Classifier score per sample, flat at 0.5 if the samples agree. Each classifier has its own scores of the original
+      axs[1].hist(scores[labels == 0], bins=50, range=(0, 1), histtype="step", color="C0" if single else color, linestyle="-" if single else ":", label=sample_labels[0] if single else None)
+      axs[1].hist(scores[labels == 1], bins=50, range=(0, 1), histtype="step", color=color, linestyle=linestyle if single else "-", label=label)
+
+      #ROC curve
+      order = np.argsort(-scores)
+      tpr = np.cumsum(labels[order] == 1) / max(np.sum(labels == 1), 1)
+      fpr = np.cumsum(labels[order] == 0) / max(np.sum(labels == 0), 1)
+      axs[2].plot(fpr, tpr, color=color, linestyle=linestyle, label=f"AUC = {metrics['AUC']:.3f}" if single else f"{label} ({metrics['AUC']:.3f})")
+
+  if not single:
+      for label, linestyle in (("Train", "-"), ("Validation", "--")): axs[0].plot([], [], color="grey", linestyle=linestyle, label=label)
+      axs[1].plot([], [], color="grey", linestyle=":", label=sample_labels[0])
+  axs[0].axhline(math.log(2), color="grey", linestyle=":", lw=0.8, label="Random guess")
+  axs[0].set_xlabel(get_label("epoch"))
+  axs[0].set_ylabel(get_label("bce"))
   axs[1].set_yscale("log")
-  axs[1].set_xlabel("Classifier score (test)")
-  axs[1].set_ylabel("Counts")
-  axs[1].legend()
+  axs[1].set_xlabel(get_label("score"))
+  axs[1].set_ylabel(get_label("counts"))
+  axs[2].plot([0, 1], [0, 1], color="grey", linestyle=":", lw=0.8)
+  axs[2].set_xlabel(get_label("fpr"))
+  axs[2].set_ylabel(get_label("tpr"))
+  axs[2].set_yticks(np.linspace(0, 1, 6))
+  add_legend(axs[2], loc="lower right" if single else None, title=None if single else "AUC")
 
-  #ROC curve
-  order = np.argsort(-scores)
-  tpr = np.cumsum(labels[order] == 1) / max(np.sum(labels == 1), 1)
-  fpr = np.cumsum(labels[order] == 0) / max(np.sum(labels == 0), 1)
-  axs[2].plot(fpr, tpr, label=f"AUC={metrics['AUC']:.4f}")
-  axs[2].plot([0, 1], [0, 1], color="grey", linestyle="--", lw=0.8)
-  axs[2].set_xlabel("False positive rate")
-  axs[2].set_ylabel("True positive rate")
-  axs[2].legend()
-
-  fig.suptitle(f"C2ST {name}: acc={metrics['acc']:.4f}  AUC={metrics['AUC']:.4f}  p={metrics['pvalue']:.3g}  N_test={metrics['N_test']}")
-  fig.savefig(os.path.join(out_dir, f"c2st_{name}.png"))
-  fig.savefig(os.path.join(out_dir, f"c2st_{name}.pdf"))
-  plt.close(fig)
-  print(f"Plotting C2ST to {out_dir}/c2st_{name}.pdf")
+  save_fig(fig, out_dir, f"c2st_{name}", panels=["loss", "score", "roc"])
 
 # ---------------------------------------------------------------------
 # Main function
@@ -164,38 +167,44 @@ def c2st_plot(history, scores, labels, metrics, sample_labels=["original","gener
 @torch.enable_grad()         #here as normal tensors (inference tensors can't be saved for backward or updated in-place)
 def c2st(inputs, args, results=None, labels=["original","generated"], out_dir="./Plots/", name="projection", batch_size=1024):
   '''
-  C2ST between inputs[0] and inputs[1] (flat [N, Ndim] arrays). The classifier is stored in out_dir/c2st_{name}.pt
-  and reused if it exists (unless --c2st-retrain), stores results[{name}_c2st_acc/AUC/pvalue].
+  C2ST between inputs[0] and each of the other inputs (flat [N, Ndim] arrays). The classifier is stored in out_dir/c2st_{name}.pt
+  (c2st_{name}_{label}.pt for several samples) and reused if it exists (unless --c2st-retrain), stores results[{name}_c2st_acc/AUC/pvalue]
+  in the results dictionary of each generated sample.
   '''
   device = getattr(args, "device", None) or ("cuda" if torch.cuda.is_available() else "cpu")
-  path = os.path.join(out_dir, f"c2st_{name}.pt")
 
-  #In-memory data, already on the device
-  data = make_c2st_data(inputs[0], inputs[1], max_samples=getattr(args, "c2st_max_samples", -1), seed=getattr(args, "seed", 0))
-  loaders = {key: make_loader(X.to(device), y.to(device), batch_size, shuffle=key=="train") for key, (X, y) in data.items()}
-  model = model_classifier(data["train"][0].shape[1]).to(device)
+  classifiers = []
+  for ic, sample in enumerate(inputs[1:]):
+      path = os.path.join(out_dir, f"c2st_{name}.pt" if len(inputs)==2 else f"c2st_{name}_{safe_name(labels[ic+1])}.pt")
 
-  #Reuse the stored classifier if it matches, otherwise train and save it
-  saved = helpers.load_torchpickle(path) if os.path.exists(path) and not getattr(args, "c2st_retrain", False) else None
-  if saved is not None and saved["model_config"] == model.config:
-      print(f"Reusing C2ST classifier {path}", flush=True)
-      model.load_state_dict(saved["model_state_dict"])
-      history = saved["history"]
-  else:
-      model.mean.copy_(data["train"][0].mean(dim=0).to(device))
-      model.std.copy_(data["train"][0].std(dim=0).clamp_min(1e-6).to(device))
-      history = train_classifier(model, loaders["test"], loaders["val"], epochs=getattr(args, "c2st_epochs", 20))
-      helpers.save_torchpickle({"model_config": model.config, "model_state_dict": model.state_dict(), "history": history}, path)
-      print(f"Saved C2ST classifier to {path}", flush=True)
+      #In-memory data, already on the device
+      data = make_c2st_data(inputs[0], sample, max_samples=getattr(args, "c2st_max_samples", -1), seed=getattr(args, "seed", 0))
+      loaders = {key: make_loader(X.to(device), y.to(device), batch_size, shuffle=key=="train") for key, (X, y) in data.items()}
+      model = model_classifier(data["train"][0].shape[1]).to(device)
 
-  #Evaluate on the held-out test split
-  logits, y = predict(model, loaders["val"])
-  scores, y = torch.sigmoid(logits).cpu().numpy(), y.cpu().numpy()
-  metrics = c2st_metrics(scores, y)
-  print(f"{name}_c2st", " ".join(f"{key} {value:.4g}" for key, value in metrics.items()), flush=True)
-  c2st_plot(history, scores, y, metrics, sample_labels=labels, out_dir=out_dir, name=name)
+      #Reuse the stored classifier if it matches, otherwise train and save it
+      saved = helpers.load_torchpickle(path) if os.path.exists(path) and not getattr(args, "c2st_retrain", False) else None
+      if saved is not None and saved["model_config"] == model.config:
+          print(f"Reusing C2ST classifier {path}", flush=True)
+          model.load_state_dict(saved["model_state_dict"])
+          history = saved["history"]
+      else:
+          model.mean.copy_(data["train"][0].mean(dim=0).to(device))
+          model.std.copy_(data["train"][0].std(dim=0).clamp_min(1e-6).to(device))
+          history = train_classifier(model, loaders["test"], loaders["val"], epochs=getattr(args, "c2st_epochs", 20))
+          helpers.save_torchpickle({"model_config": model.config, "model_state_dict": model.state_dict(), "history": history}, path)
+          print(f"Saved C2ST classifier to {path}", flush=True)
 
-  if results is not None:
-      for key in ["acc", "AUC", "pvalue"]:
-          results[f"{name}_c2st_{key}"] = metrics[key]
-  return metrics
+      #Evaluate on the held-out test split
+      logits, y = predict(model, loaders["val"])
+      scores, y = torch.sigmoid(logits).cpu().numpy(), y.cpu().numpy()
+      metrics = c2st_metrics(scores, y)
+      print(f"{labels[ic+1]} {name}_c2st", " ".join(f"{key} {value:.4g}" for key, value in metrics.items()), flush=True)
+      classifiers.append((history, scores, y, metrics))
+
+      if results is not None:
+          for key in ["acc", "AUC", "pvalue"]:
+              results[ic][f"{name}_c2st_{key}"] = metrics[key]
+
+  c2st_plot(classifiers, sample_labels=labels, out_dir=out_dir, name=name)
+  return [metrics for _, _, _, metrics in classifiers]

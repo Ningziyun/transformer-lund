@@ -9,28 +9,31 @@ import matplotlib
 matplotlib.use("Agg")  # no GUI backend needed, we only save files
 import matplotlib.pyplot as plt
 
+from helpers_style import LINESTYLES, get_label, make_pads, save_fig
+
 scale_N = {
-    "MDN 4vec": ["/sps/atlas/r/rles/brown_models/full_relvec_MDN/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N10000_E256/arguments.txt"],
-    "FM 4vec": ["/sps/atlas/r/rles/brown_models/full_relvec_FM/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N10000_E256/arguments.txt"],
-    "VQVAE 4vec": ["/sps/atlas/r/rles/brown_models/full_relvec_VQVAE/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N10000_E256/arguments.txt"],
-    "MDN LundTree": ["/sps/atlas/r/rles/brown_models/full_lundtree_MDN/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N10000_E256/arguments.txt"],
-    "FM LundTree": ["/sps/atlas/r/rles/brown_models/full_lundtree_FM/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N10000_E256/arguments.txt"],
-    "VQVAE LundTree": ["/sps/atlas/r/rles/brown_models/full_lundtree_VQVAE/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N10000_E256/arguments.txt"],
+    "4-vector MDN": ["/sps/atlas/r/rles/brown_models/full_relvec_MDN/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N10000_E256/arguments.txt"],
+    "4-vector FM": ["/sps/atlas/r/rles/brown_models/full_relvec_FM/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N10000_E256/arguments.txt"],
+    "4-vector VQ-VAE": ["/sps/atlas/r/rles/brown_models/full_relvec_VQVAE/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N10000_E256/arguments.txt"],
+    "Lund-tree MDN": ["/sps/atlas/r/rles/brown_models/full_lundtree_MDN/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N10000_E256/arguments.txt"],
+    "Lund-tree FM": ["/sps/atlas/r/rles/brown_models/full_lundtree_FM/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N10000_E256/arguments.txt"],
+    "Lund-tree VQ-VAE": ["/sps/atlas/r/rles/brown_models/full_lundtree_VQVAE/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N100000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N10000_E256/arguments.txt"],
 }
 scale_E = {
-    "MDN 4vec": ["/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E512/arguments.txt"],
-    "FM 4vec": ["/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E512/arguments.txt"],
-    "VQVAE 4vec": ["/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E512/arguments.txt"],
-    "MDN LundTree": ["/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E512/arguments.txt"],
-    "FM LundTree": ["/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E512/arguments.txt"],
-    "VQVAE LundTree": ["/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E512/arguments.txt"],
+    "4-vector MDN": ["/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_MDN_N1000000_E512/arguments.txt"],
+    "4-vector FM": ["/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_FM_N1000000_E512/arguments.txt"],
+    "4-vector VQ-VAE": ["/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_relvec_VQVAE_N1000000_E512/arguments.txt"],
+    "Lund-tree MDN": ["/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_MDN_N1000000_E512/arguments.txt"],
+    "Lund-tree FM": ["/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_FM_N1000000_E512/arguments.txt"],
+    "Lund-tree VQ-VAE": ["/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E64/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E128/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E256/arguments.txt", "/sps/atlas/r/rles/brown_models/scale_lundtree_VQVAE_N1000000_E512/arguments.txt"],
 }
 
 metrics=["best_loss", 
         "EEC_JSD", "E3C_JSD", 
         "lund_primary_ratio_JSD", "lund_full_ratio_JSD", 
         "highlevel_metrics_multiplicity_JSD", "highlevel_metrics_log_m2_pt2_JSD", "highlevel_metrics_jet_pt_JSD", "highlevel_metrics_tau21_JSD",
-        "projection_lund_primary_c2st_AUC","projection_lund_full_c2st_AUC","projection_4vec_c2st_AUC"
+        "projection_lund_primary_c2st_AUC","projection_lund_full_c2st_AUC","projection_4vec_c2st_AUC",
+        "lund_primary_ratio_frac_outside", "lund_full_ratio_frac_outside"
         ]
 
 frames = [
@@ -95,7 +98,7 @@ frames = [
          "N=1e8": ["/sps/atlas/r/rles/brown_models/full_lundtree_MDN/arguments.txt"],
        },
      ],
-     "input_labels": ["relvec", "lundtree"],
+     "input_labels": ["4-vector MDN", "Lund-tree MDN"],
      "xscale":"log",
      "yscale":"linear",
      "loss_treatment":"raw",
@@ -305,8 +308,8 @@ def make_plot(frame, y_metric, results, outdir, output_file, verbose=False):
             ys = ratio_to_min(ys)
             data[group] = [(x, y, f) for (x, _, f), y in zip(pts, ys)]
 
-    fig, ax = plt.subplots(1, 1)
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    fig, (ax,), _ = make_pads(1)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"][1:] #black is for the target
 
     # Colour per (set, group): default colour cycle for a single set (as before),
     # light-to-dark shades of one colour map per set when there are several.
@@ -328,6 +331,7 @@ def make_plot(frame, y_metric, results, outdir, output_file, verbose=False):
         color = group_colors[(si, group)]
         set_label = input_sets[si][0]
         group_label = f"{set_label} {group}" if multi_set else group
+        linestyle = LINESTYLES[(si if multi_set else list(input_sets[si][1]).index(group)) % len(LINESTYLES)]
 
         if not list_mode:
             # Scaling plot: one point per file, one line per group
@@ -337,7 +341,7 @@ def make_plot(frame, y_metric, results, outdir, output_file, verbose=False):
             ys = [p[1] for p in pts]
             if verbose:
                 print(group_label, xs, ys)
-            ax.plot(xs, ys, marker="o", color=color, label=group_label)
+            ax.plot(xs, ys, marker="o", color=color, linestyle=linestyle, label=group_label)
 
         else:
             # List plot: one curve per file, shaded by the file's x value
@@ -353,22 +357,17 @@ def make_plot(frame, y_metric, results, outdir, output_file, verbose=False):
                     label = f"{group_label} ({x_metric}={fmt(xval)})"
                 if verbose:
                     print(label, list(xs), list(yval))
-                ax.plot(xs, yval, marker="o", markersize=3, color=color, alpha=alpha, label=label)
+                ax.plot(xs, yval, marker="o", markersize=3, color=color, linestyle=linestyle, alpha=alpha, label=label)
 
     # Style
-    ax.set_xlabel(frame.get("xlabel", x_metric) if list_mode else frame.get("xlabel", x_metric))
-    ax.set_ylabel(frame.get("ylabel", y_metric))
+    scaled = "loss" in y_metric and frame.get("loss_treatment","raw")=="scale"
+    ax.set_xlabel(frame.get("xlabel", get_label(x_metric)))
+    ax.set_ylabel(frame.get("ylabel", get_label(y_metric) + (" / minimum" if scaled else "")))
     ax.set_xscale(frame.get("xscale", "log"))
     ax.set_yscale(frame.get("yscale", "log"))
-    ax.legend(fontsize="small")
-    fig.tight_layout()
 
     # Save output
-    os.makedirs(outdir, exist_ok=True)
-    name = f"{output_file}_{frame['name']}_{y_metric}"
-    fig.savefig(os.path.join(outdir, name + ".png"))
-    fig.savefig(os.path.join(outdir, name + ".pdf"))
-    plt.close(fig)
+    save_fig(fig, outdir, f"{output_file}_{frame['name']}_{y_metric}")
 
 if __name__ == "__main__":
 

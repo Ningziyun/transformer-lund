@@ -7,8 +7,7 @@ import inspect
 import numpy as np
 import awkward as ak
 import math
-import re
-import textwrap
+import argparse
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import matplotlib.ticker as ticker
@@ -20,97 +19,11 @@ import torch
 import helpers
 import helpers_lundtree
 import helpers_classifier
+from helpers_style import LINESTYLES, get_label, make_pads, save_fig
 
 # ---------------------------------------------------------------------
 # Support functions
 # ---------------------------------------------------------------------
-def _parse_caption_fields(label):
-    text = str(label).replace("\n", " ")
-    fields = {}
-    parts = str(label).splitlines()
-    if len(parts) > 0:
-        first_tokens = parts[0].split()
-        if len(first_tokens) > 0:
-            fields["model"] = first_tokens[0]
-
-    # Captions for intermediate checkpoints can include both the plotted
-    # checkpoint and the run's best epoch, e.g. "model ep 1 best ep 7".
-    # The comparison title should describe the plotted stage first.
-    match = re.search(r"(?<!best )\bep\s+\d+", text)
-    if match:
-        fields["checkpoint"] = match.group(0)
-    else:
-        match = re.search(r"\bbest ep\s+\d+", text)
-        if match:
-            fields["checkpoint"] = match.group(0)
-
-    for key, pattern, label_text in (
-        ("bs", r"\bbs\s+([^\s]+)", "bs"),
-        ("lr", r"\blr\s+([^\s]+)", "lr"),
-        ("tot", r"\btot\s+([^\s]+)", "tot"),
-        ("min_lr", r"\bmin lr\s+([^\s]+)", "min lr"),
-        ("lr_f", r"\blr_f\s+([^\s]+)", "lr_f"),
-        ("start_ep", r"\bstart ep\s+([^\s]+)", "start ep"),
-    ):
-        match = re.search(pattern, text)
-        if match:
-            fields[key] = f"{label_text} {match.group(1)}"
-
-    sched_match = re.search(r"\bsched\s+(.+?)(?:\s+start ep|\s+lr_f|\s+min lr|$)", text)
-    if sched_match:
-        fields["sched"] = f"sched {sched_match.group(1).strip()}"
-    elif "cos damping" in text:
-        fields["sched"] = "sched cos damping"
-    elif "cosine" in text:
-        fields["sched"] = "sched cosine"
-    elif "plateau" in text:
-        fields["sched"] = "sched plateau"
-
-    return fields
-
-def _caption_comparison(labels, first_run_idx=1):
-    run_labels = list(labels[first_run_idx:])
-    field_order = ["model", "checkpoint", "bs", "lr", "tot", "sched", "start_ep", "lr_f", "min_lr"]
-    parsed = [_parse_caption_fields(label) for label in run_labels]
-
-    common = []
-    diff_labels = []
-    for idx, fields in enumerate(parsed):
-        items = []
-        for key in field_order:
-            values = [item.get(key) for item in parsed]
-            present_values = [value for value in values if value not in (None, "")]
-            if len(present_values) == len(parsed) and len(set(present_values)) == 1:
-                continue
-            if fields.get(key):
-                items.append(fields[key])
-        diff_labels.append("\n".join(items) if items else f"run {idx + 1}")
-
-    if parsed:
-        for key in field_order:
-            values = [item.get(key) for item in parsed]
-            present_values = [value for value in values if value not in (None, "")]
-            if len(present_values) == len(parsed) and len(set(present_values)) == 1:
-                common.append(present_values[0])
-
-    return diff_labels, common
-
-def _plot_note_from_common(common_items, unavailable_notes=None):
-    note_lines = []
-    if common_items:
-        note_lines.append("Plot: " + "; ".join(common_items))
-    if unavailable_notes:
-        note_lines.extend(
-            f"{str(label).replace(chr(10), ' ')}: unavailable ({reason})"
-            for label, reason in unavailable_notes
-        )
-    return note_lines
-
-def _wrapped_note(note_lines, width=150):
-    if not note_lines:
-        return ""
-    return "\n".join(textwrap.wrap(" | ".join(note_lines), width=width, break_long_words=False))
-
 def _resolve_hist2d_shape(nplots, hist2d_shape=None):
   if hist2d_shape is not None:
     nrows, ncols = hist2d_shape
@@ -262,12 +175,12 @@ def hist_metrics(counts_ref, counts_comp, sumw2_ref=None, sumw2_comp=None, norma
     metrics["TV"] = float(0.5*np.sum(np.abs(p - q)))
     return metrics
 
-def store_hist_metrics(results, prefix, metrics):
+def store_hist_metrics(results, prefix, metrics, label=""):
     '''Store the hist_metrics of one comparison as results[prefix_chi2_dof], results[prefix_JSD], etc. and print them'''
-    print(prefix, " ".join(f"{key} {value:.4g}" for key, value in metrics.items()))
+    print(label, prefix, " ".join(f"{key} {value:.4g}" for key, value in metrics.items()))
     if results is None: return
-    for key in ["chi2_dof", "JSD", "hellinger", "TV"]:
-        results[f"{prefix}_{key}"] = metrics[key]
+    for key in ["chi2_dof", "JSD", "hellinger", "TV", "frac_outside"]:
+        if key in metrics: results[f"{prefix}_{key}"] = metrics[key]
 
 def fix_badjets(args, plot_inputs, results=None):
     #Check for bad values:
@@ -313,133 +226,112 @@ def fix_badjets(args, plot_inputs, results=None):
         N_badconst = np.sum(mask_badconst)
         bad_jets = np.any(mask_badconst, axis=1)
         N_badjets = np.sum(bad_jets)
-        if results: results["frac_bad"]=N_badconst/(jets.shape[0]*jets.shape[1]*jets.shape[2])
+        if results: results[ii]["frac_bad"]=N_badconst/(jets.shape[0]*jets.shape[1]*jets.shape[2])
         print("frac_badconst %0.3e % 0.3e"%(N_badconst/(jets.shape[0]*jets.shape[1]*jets.shape[2]),N_badjets/(jets.shape[0]*jets.shape[1])))
 
         #mask if wanr
         if args.mask_bad:
             jets[mask_badconst] = -1
 
-def hist_with_ratio(ax, rax, data_list, labels, linestyles, bin_range, xlabel, bins=20, ratio_ylim=(0.0, 2.0), weights=None, sumw2_ref=None):
+def hist_with_ratio(ax, rax, data_list, labels, linestyles, bin_range, xlabel, bins=20, ratio_ylim=(0.0, 2.0), weights=None, sumw2_ref=None, ylabel="counts"):
     '''
     Histograms of data_list on ax, and their ratio to data_list[0] on rax (placed underneath).
     The grey band on the ratio panel is the uncertainty of the reference: Poisson, or sqrt(sumw2_ref) for weighted histograms.
     bins is a number of equal bins over bin_range, or an array of bin edges. weights is an optional list of per-entry weights
-    for each dataset (e.g. pre-filled histograms passed as bin centres weighted by their contents).
+    for each dataset (e.g. pre-filled histograms passed as bin centres weighted by their contents). xlabel and ylabel are names in LABELS.
     '''
     edges = np.asarray(bins, dtype=float) if np.ndim(bins) else np.linspace(bin_range[0], bin_range[1], bins + 1)
+    if weights is not None and sumw2_ref is None: sumw2_ref = np.histogram(data_list[0], bins=edges, weights=weights[0]**2)[0]
 
     #Make main histogram
-    counts = [ax.hist(d, bins=edges, weights=None if weights is None else weights[jj], histtype="step", color=f"C{jj}", linestyle=linestyles[jj], label=labels[jj])[0] for jj, d in enumerate(data_list)]
+    counts = [ax.hist(d, bins=edges, weights=None if weights is None else weights[jj], histtype="step", color=f"C{jj}", linestyle=linestyles[jj % len(linestyles)], label=labels[jj])[0] for jj, d in enumerate(data_list)]
+    ax.stairs(counts[0], edges, fill=True, color="C0", alpha=0.1, lw=0)
 
     #Make the ratio pannel
     with np.errstate(divide="ignore", invalid="ignore"):
         ref = counts[0]
         rel_err = np.sqrt(ref if sumw2_ref is None else sumw2_ref) / ref
         rax.stairs(1 + rel_err, edges, baseline=1 - rel_err, fill=True, color="grey", alpha=0.3, lw=0)
-        for jj, n in enumerate(counts): rax.stairs(n / ref, edges, color=f"C{jj}", linestyle=linestyles[jj])
+        for jj, n in enumerate(counts[1:], 1): rax.stairs(n / ref, edges, baseline=None, color=f"C{jj}", linestyle=linestyles[jj % len(linestyles)])
 
     #Plot style
-    ax.set_ylabel("Counts")
-    ax.set_yscale("log")
-    ax.legend()
-    #ax.tick_params(labelbottom=False)
-    ax.tick_params(axis="both", which="both", direction="in", top=True, right=True, labelbottom=False)
-    ax.xaxis.set_minor_locator(ticker.AutoMinorLocator())
+    ax.set_ylabel(get_label(ylabel))
+    filled = np.concatenate(counts)[np.concatenate(counts) > 0]
+    if len(filled)>0 and filled.max() < 10*filled.min(): ax.set_ylim(bottom=0) #less than a decade, nothing to see on a log axis
+    else: ax.set_yscale("log")
+    ax.tick_params(labelbottom=False)
 
     rax.axhline(1.0, color="grey", lw=0.8)
     rax.set_ylim(*ratio_ylim)
-    #rax.set_ylabel(f"Ratio to\n{labels[0]}")
-    rax.set_ylabel("Ratio")
-    rax.set_xlabel(xlabel)
+    rax.set_ylabel(get_label("ratio"))
+    rax.set_xlabel(get_label(xlabel))
     rax.set_xlim(edges[0], edges[-1])
-    rax.yaxis.set_major_locator(ticker.MultipleLocator(0.5))
-    rax.yaxis.set_minor_locator(ticker.AutoMinorLocator())
+    rax.yaxis.set_major_locator(ticker.MaxNLocator(4, prune="both"))
 
     return counts, edges
 
 # ---------------------------------------------------------------------
 # Loss learning rate plots
 # ---------------------------------------------------------------------
-def loss_plot(loss_train,loss_test,out_dir="./Plots/"):
+def loss_plot(loss_train,loss_test,out_dir="./Plots/",labels=None):
+  '''Train and test loss of one run, or of several runs given as lists with their labels'''
+  if labels is None: loss_train, loss_test = [loss_train], [loss_test]
 
-  if not os.path.exists(out_dir):
-    os.makedirs(out_dir)
-
-  train_arr = np.asarray(loss_train, dtype=float)
-  test_arr = np.asarray(loss_test, dtype=float)
-  n_epochs = min(len(train_arr), len(test_arr))
-  train_arr = train_arr[:n_epochs]
-  test_arr = test_arr[:n_epochs]
-  finite = np.isfinite(train_arr) & np.isfinite(test_arr)
-  truncated = False
-  if np.any(~finite):
-    first_bad = int(np.argmax(~finite))
-    train_arr = train_arr[:first_bad]
-    test_arr = test_arr[:first_bad]
-    n_epochs = first_bad
-    truncated = True
-
-  epochs=range(1, n_epochs + 1)
+  runs = []
+  for train_arr, test_arr in zip(loss_train, loss_test):
+    train_arr = np.asarray(train_arr, dtype=float)
+    test_arr = np.asarray(test_arr, dtype=float)
+    n_epochs = min(len(train_arr), len(test_arr))
+    finite = np.isfinite(train_arr[:n_epochs]) & np.isfinite(test_arr[:n_epochs])
+    if np.any(~finite):
+      n_epochs = int(np.argmax(~finite))
+      print(f"Loss history truncated at epoch {n_epochs}, next epoch contains nan/inf", flush=True)
+    runs.append((train_arr[:n_epochs], test_arr[:n_epochs]))
 
   #Move to delta-loss if negative values
-  min_train=np.min(train_arr)
-  min_test=np.min(test_arr)
-  if min_train<0 or min_test<0:
-      min_total=min(min_train,min_test)-1
-      train_arr-=min_total
-      test_arr-=min_total
+  min_total = min([np.min(arr) for run in runs for arr in run if len(arr)>0], default=0)
+  shift = min_total-1 if min_total<0 else 0
 
-  fig,ax = plt.subplots(figsize=(6.0, 4.0))
-  if n_epochs > 0:
-    ax.plot(epochs, train_arr, marker="o", label="Train")
-    ax.plot(epochs, test_arr, marker="o", label="Test")
-  if truncated:
-    ax.text( 0.5, 0.5, f"Loss history truncated at epoch {n_epochs}\nnext epoch contains nan/inf", ha="center", va="center", transform=ax.transAxes, fontsize=9,)
-  ax.legend()
-  ax.set_xlabel("Epoch")
-  ax.set_ylabel("Loss")
-  if min_train<0 or min_test<0:
-      ax.set_ylabel("Delta*Loss+1")
+  fig, (ax,), _ = make_pads(1)
+  for jj, (train_arr, test_arr) in enumerate(runs):
+    epochs = range(1, len(train_arr) + 1)
+    ax.plot(epochs, train_arr-shift, marker="o", color=f"C{jj+1}", label="Train" if labels is None else labels[jj])
+    ax.plot(epochs, test_arr-shift, marker="o", color=f"C{jj+1}", linestyle="--", label="Test" if labels is None else None)
+  if labels is not None:
+    for label, linestyle in (("Train", "-"), ("Test", "--")): ax.plot([], [], color="grey", linestyle=linestyle, label=label)
+  ax.set_xlabel(get_label("epoch"))
+  ax.set_ylabel(get_label("delta_loss" if shift else "loss"))
   ax.set_yscale("log")
-  ax.grid(True)
-  fig.savefig(os.path.join(out_dir,"loss_vs_epoch.png"))
-  fig.savefig(os.path.join(out_dir,"loss_vs_epoch.pdf"))
-  plt.close(fig)
+  ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+  save_fig(fig, out_dir, "loss_vs_epoch")
 
-  print(f"Plotting loss to {out_dir}/loss_vs_epoch.pdf")
-
-def lr_plot(lr_history, out_dir=""):
+def lr_plot(lr_history, out_dir="", labels=None):
+    '''Learning rate of one run, or of several runs given as a list with their labels'''
     if lr_history is None or len(lr_history) == 0:
         return
-    fig = plt.figure(figsize=(6.0, 4.0))
-    plt.plot(range(1, len(lr_history) + 1), lr_history, marker="o")
-    plt.xlabel("Epoch")
-    plt.ylabel("Learning Rate")
-    plt.title("Learning Rate vs Epoch")
-    plt.grid(True)
-    fig.savefig(os.path.join(out_dir, "lr_vs_epoch.png"))
-    fig.savefig(os.path.join(out_dir, "lr_vs_epoch.pdf"))
-    plt.close(fig)
-    print(f"Plotting learning rate to {out_dir}/lr_vs_epoch.pdf")
+    fig, (ax,), _ = make_pads(1)
+    for jj, history in enumerate([lr_history] if labels is None else lr_history):
+        ax.plot(range(1, len(history) + 1), history, marker="o", color=f"C{jj+1}", linestyle=LINESTYLES[jj % len(LINESTYLES)], label=None if labels is None else labels[jj])
+    ax.set_xlabel(get_label("epoch"))
+    ax.set_ylabel(get_label("lr"))
+    ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+    save_fig(fig, out_dir, "lr_vs_epoch")
 
 # ---------------------------------------------------------------------
 # Main plots
 # ---------------------------------------------------------------------
-# x-axis labels of each feature in the flat inputs, per input format
+# names in LABELS of each feature in the flat inputs, per input format
 PROJECTION_LABELS = {
-    "ktdr": [r"$\log(k_t)$", r"$\log(1/\Delta R)$"],
-    "4vec": [r"$E$ [GeV]", r"$p_x$ [GeV]", r"$p_y$ [GeV]", r"$p_z$ [GeV]"],
-    "relvec": [r"$p_T$ fraction", r"$\Delta\eta$", r"$\Delta\phi$"],
+    "ktdr": ["log_kt", "log_inv_delta_R"],
+    "4vec": ["E", "px", "py", "pz"],
+    "relvec": ["ptfrac", "deta", "dphi"],
 }
 
-def projection_plot(args, inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None, results=None):
+def projection_plot(args, inputs,labels=["original","generated","predicted"],out_dir="./Plots/", name="projection", unavailable_notes=None, feature_labels=None, results=None, xlabel_suffix=""):
 
     #Make ouput directory if needed
     if not os.path.exists(out_dir):
         os.makedirs(out_dir)
-
-    linestyles=["-","--","-.",":"]
 
     #Get ranges
     Ndim=inputs[0].shape[1]
@@ -451,36 +343,29 @@ def projection_plot(args, inputs,labels=["original","generated","predicted"],out
             mins[ii]=min(mins[ii],np.min(inputs[jj][:,ii]))
             maxs[ii]=max(maxs[ii],np.max(inputs[jj][:,ii]))
 
-    #make plot, one row per feature
-    fig, axs = plt.subplots(Ndim,1,figsize=(8.0,max(8.0,2.4*Ndim)),constrained_layout=True)
-    if Ndim==1: axs=[axs]
-    metrics=[]
+    #make plot, one pad per feature
+    features=[feature_labels[ii] if feature_labels is not None and ii < len(feature_labels) else f"feature {ii}" for ii in range(Ndim)]
+    fig, axs, raxs = make_pads(Ndim, ratio=True)
+    metrics=[[] for _ in inputs[1:]]
     for ii in range(Ndim):
-        counts=[]
-        for jj in range(Nin):
-            counts.append(axs[ii].hist(inputs[jj][:,ii],bins=20,range=[mins[ii],maxs[ii]],histtype="step",density=False,linestyle=linestyles[jj],label=labels[jj])[0])
-        if Nin>1: metrics.append(hist_metrics(counts[0], counts[1]))
-        if ii==0: axs[0].legend()
-        axs[ii].set_yscale("log")
-        axs[ii].set_xlabel(feature_labels[ii] if feature_labels is not None and ii < len(feature_labels) else f"feature {ii}")
-        axs[ii].set_ylabel("Counts")
+        xlabel = get_label(features[ii]) if not xlabel_suffix else get_label(features[ii]).replace(" [GeV]","")+xlabel_suffix #no units after the preprocessing
+        counts, _ = hist_with_ratio(axs[ii], raxs[ii], [p[:,ii] for p in inputs], labels, LINESTYLES, (mins[ii], maxs[ii]), xlabel)
+        for jj, m in enumerate(metrics): m.append(hist_metrics(counts[0], counts[jj+1]))
 
     #Add some notes if needed
     if unavailable_notes:
-        note_text = "Unavailable:\n" + "\n".join(f"{label}: {reason}" for label, reason in unavailable_notes)
-        fig.text(0.98, 0.5, note_text, ha="right", va="center", fontsize=8)
+        note_text = "Unavailable: " + ", ".join(f"{label} ({reason})" for label, reason in unavailable_notes)
+        fig.text(0.01, 0.99, note_text, ha="left", va="top", fontsize=8)
 
     #Save the metrics of each marginal, list over features of dicts {chi2_dof, JSD, hellinger, TV, ...}
-    for ii, m in enumerate(metrics): print(f"{name} feature {ii}", " ".join(f"{key} {value:.4g}" for key, value in m.items()))
-    if results is not None and metrics: results[name+"_metrics"]=metrics
+    for jj, ms in enumerate(metrics):
+        for feature, m in zip(features, ms): print(f"{labels[jj+1]} {name} {feature}", " ".join(f"{key} {value:.4g}" for key, value in m.items()))
+        if results is not None: results[jj][name+"_metrics"]=ms
 
     #Classifier two-sample test on the full Ndim rows, if requested
     if args is not None and getattr(args, "c2st", False) and Nin>1: helpers_classifier.c2st(inputs, args, results, labels=labels, out_dir=out_dir, name=name)
 
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting projections to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=features)
 
 def lundtree_projection_plot(args, inputs, labels=["original","generated","predicted"], out_dir="./Plots/", name="projection", unavailable_notes=None, results=None):
     """
@@ -490,47 +375,33 @@ def lundtree_projection_plot(args, inputs, labels=["original","generated","predi
     if not os.path.exists(out_dir):
         os.makedirs(out_dir)
 
-    linestyles=["-","--","-.",":"]
-    Nfeat=len(helpers_lundtree.FEATURE_LABELS)
-    feature_labels=helpers_lundtree.FEATURE_LABELS
+    features=helpers_lundtree.SPLIT_FEATURE_NAMES
     splits=[p[p[:,-1]==1] for p in inputs]
-
-    fig, axs = plt.subplots(Nfeat+1,1,figsize=(8.0,2.4*(Nfeat+1)),constrained_layout=True)
+    fig, axs, raxs = make_pads(len(features)+1, ratio=True)
 
     #Feature shapes of the splitting nodes, normalized per split (the node-type panel compares the number of splits)
-    for ii in range(Nfeat):
+    for ii, feature in enumerate(features):
         circular = ii == helpers_lundtree.VARPHI
         lo,hi = (-np.pi,np.pi) if circular else (min(np.min(p[:,ii]) for p in splits), max(np.max(p[:,ii]) for p in splits))
-        for jj,p in enumerate(splits):
-            axs[ii].hist(p[:,ii],bins=40,range=[lo,hi],density=True,histtype="step",linestyle=linestyles[jj],label=labels[jj])
+        hist_with_ratio(axs[ii], raxs[ii], [p[:,ii] for p in splits], labels, LINESTYLES, (lo,hi), feature, bins=40, weights=[np.full(len(p),40/(hi-lo)/len(p)) for p in splits], ylabel="density")
         if circular:
-            axs[ii].set_ylim(bottom=0) #nearly flat, a log axis would exaggerate few-percent differences
-        else:
-            axs[ii].set_yscale("log")
-        axs[ii].set_xlabel(feature_labels[ii]+" (splitting nodes)")
-        axs[ii].set_ylabel("Density per split")
-    axs[0].legend()
+            axs[ii].set_yscale("linear") #nearly flat, a log axis would exaggerate few-percent differences
+            axs[ii].set_ylim(bottom=0)
 
     #Node-type proportions over all tokens
-    ax=axs[-1]
-    for jj,p in enumerate(inputs):
-        ax.hist(p[:,-1],bins=[-1.5,-0.5,0.5,1.5],weights=np.full(len(p),1/len(p)),histtype="step",linestyle=linestyles[jj],label=labels[jj])
-    ax.set_xticks([-1,0,1],["padding","leaf","split"])
-    ax.set_xlabel("node type")
-    ax.set_ylabel("Fraction of tokens")
-    ax.legend()
+    hist_with_ratio(axs[-1], raxs[-1], [p[:,-1] for p in inputs], labels, LINESTYLES, None, "split", bins=[-1.5,-0.5,0.5,1.5], weights=[np.full(len(p),1/len(p)) for p in inputs], ylabel="fraction")
+    raxs[-1].set_xticks([-1,0,1],["padding","leaf","split"])
+    axs[-1].set_yscale("linear")
+    axs[-1].set_ylim(bottom=0)
 
     if unavailable_notes:
-        note_text = "Unavailable:\n" + "\n".join(f"{label}: {reason}" for label, reason in unavailable_notes)
-        fig.text(0.98, 0.5, note_text, ha="right", va="center", fontsize=8)
+        note_text = "Unavailable: " + ", ".join(f"{label} ({reason})" for label, reason in unavailable_notes)
+        fig.text(0.01, 0.99, note_text, ha="left", va="top", fontsize=8)
 
     #Classifier two-sample test on the full token rows (features and split flag), if requested
     if args is not None and getattr(args, "c2st", False) and len(inputs)>1: helpers_classifier.c2st(inputs, args, results, labels=labels, out_dir=out_dir, name=name)
 
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting projections to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=[*features, "node_type"])
 
 def lund_plot(
     inputs,
@@ -544,7 +415,7 @@ def lund_plot(
     hist2d_layout=None,
     unavailable_notes=None,
     name="lund",
-    title="Lund Plane Distribution",
+    title="Lund plane",
 ):
     #Sanity check input size
     Nin=len(inputs)
@@ -555,12 +426,6 @@ def lund_plot(
     #Get some plotting stuff
     unavailable_notes = unavailable_notes or []
     Nplots = Nin + len(unavailable_notes)
-    use_compared_titles = Nplots > 1
-    diff_labels, common_items = _caption_comparison(labels, first_run_idx=1) if use_compared_titles else ([], [])
-
-    #Make ouput directory if needed
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
 
     #Get ranges
     mins=np.zeros(Ndim)
@@ -576,60 +441,42 @@ def lund_plot(
     if hist2d_shape is None:
         hist2d_shape = hist2d_layout
     nrows, ncols = _resolve_hist2d_shape(Nplots, hist2d_shape)
-    fig, axs = plt.subplots(nrows, ncols, figsize=(5.0 * ncols + 1.0, 4.4 * nrows + 0.6), squeeze=False,)
-    flat_axs = axs.ravel()
-    used_axs = flat_axs[:Nplots]
+    fig, axs, caxs = make_pads(Nplots, ncols, cbar=1)
 
     #make plot
-    last_hist = None
+    hists = []
     for jj in range(Nin):
-        ax = used_axs[jj]
+        ax = axs[jj]
 
         # Plot 2D histogram
-        last_hist = ax.hist2d(inputs[jj][:, 1], inputs[jj][:, 0], range=[x_range, y_range], bins=hist2d_bins, cmap="Blues", norm="log", weights=np.full((len(inputs[jj][:, 0])), 1/Njet))
+        hists.append(ax.hist2d(inputs[jj][:, 1], inputs[jj][:, 0], range=[x_range, y_range], bins=hist2d_bins, cmap="viridis", norm="log", edgecolor="face", weights=np.full((len(inputs[jj][:, 0])), 1/Njet)))
 
         # Add titles and labels
-        if use_compared_titles:
-            if jj == 0:
-                panel_label = "original"
-            elif jj - 1 < len(diff_labels):
-                panel_label = diff_labels[jj - 1]
-            else:
-                panel_label = f"run {jj}"
-        else:
-            panel_label = str(labels[jj]) if jj < len(labels) else f"sample_{jj}"
-        ax.set_title(panel_label, pad=8, fontsize=10)
+        ax.set_title(title)
+        ax.text(0.96, 0.95, labels[jj], ha="right", va="top", transform=ax.transAxes)
 
         # Axis labels
-        ax.set_xlabel(r"$\log(1/\Delta R)$")
-        ax.set_ylabel(r"$\log(k_t)$")
+        ax.set_xlabel(get_label("log_inv_delta_R"))
+        ax.set_ylabel(get_label("log_kt"))
+
+    # Add colorbars, with the same scale for every hist
+    filled = np.concatenate([h[0][h[0] > 0] for h in hists])
+    for h, (cax,) in zip(hists, caxs):
+        h[3].set_clim(filled.min(), max(filled.max(), 10*filled.min()))
+        fig.colorbar(h[3], cax=cax, label=get_label("lund_density"))
+        cax.yaxis.set_minor_formatter(ticker.NullFormatter())
 
     #If instead of plot filling in with a text saying not available
     for offset, (label, reason) in enumerate(unavailable_notes):
-        ax = used_axs[Nin + offset]
+        ax = axs[Nin + offset]
         ax.set_title(label)
-        ax.text(0.5, 0.5, f"Plot unavailable\n{reason}", ha="center", va="center", transform=ax.transAxes, fontsize=10, wrap=True,)
+        ax.text(0.5, 0.5, f"Plot unavailable\n{reason}", ha="center", va="center", transform=ax.transAxes, fontsize=8, wrap=True,)
         ax.set_xticks([])
         ax.set_yticks([])
-        ax.set_visible(False)
-
-    # Add colorbar to last hist
-    if last_hist is not None:
-      cbar = fig.colorbar(last_hist[3], ax=used_axs.tolist(), fraction=0.022, pad=0.055)
-      cbar.set_label("N/N(jets)")
-
-    #Add label
-    fig.suptitle(title, fontsize=14, y=0.985)
-    caption_lines = _plot_note_from_common(common_items, unavailable_notes)
-    bottom_margin = 0.13 if caption_lines else 0.09
-    fig.subplots_adjust(left=0.08, right=0.88, bottom=bottom_margin, top=0.90, wspace=0.30, hspace=0.55)
-    if caption_lines: fig.text(0.08, 0.025, _wrapped_note(caption_lines, width=150), ha="left", va="bottom", fontsize=8,)
+        caxs[Nin + offset][0].set_visible(False)
 
     # Save
-    fig.savefig(os.path.join(out_dir, name + ".png"), bbox_inches="tight")
-    fig.savefig(os.path.join(out_dir, name + ".pdf"), bbox_inches="tight")
-    plt.close(fig)
-    print(f"Plotting lund-plot to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=labels[:Nin])
 
 def lund_plot_ratio(
     inputs,
@@ -646,8 +493,16 @@ def lund_plot_ratio(
     min_reference_count=5,
     max_abs_diff=1.0,
     name="lund_ratio",
-    title="Lund Plane Fractional Difference",
+    title="Lund plane",
 ):
+
+    '''
+    Fractional difference (original - generated) / original = 1 - generated / original of the Lund plane, in the bins with at least
+    min_reference_count original entries: the support of the original, outlined in black. The color is clipped at +/- max_abs_diff.
+    Outside of it the fraction is meaningless, so the second color scale shows the generated splits per jet that land there.
+    The stored metrics use every entry, also the ones outside of the plotted range, and frac_outside is the fraction of the
+    generated entries outside of the support.
+    '''
 
     #Sanity check input size
     Nin=len(inputs)
@@ -660,13 +515,6 @@ def lund_plot_ratio(
     #Get some plotting stuff
     unavailable_notes = unavailable_notes or []
     Nplots = Nin-1 + len(unavailable_notes)
-    use_compared_titles = Nplots > 1
-    diff_labels, common_items = _caption_comparison(labels, first_run_idx=1) if use_compared_titles else ([], [])
-    comparison_labels = diff_labels if len(diff_labels) > 0 else labels[1:]
-
-    #Make ouput directory if needed
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
 
     #Get ranges
     mins=np.zeros(Ndim)
@@ -682,80 +530,77 @@ def lund_plot_ratio(
     if hist2d_shape is None:
         hist2d_shape = hist2d_layout
     nrows, ncols = _resolve_hist2d_shape(Nplots, hist2d_shape)
-    fig, axs = plt.subplots(nrows, ncols, figsize=(5.0 * ncols + 1.0, 4.4 * nrows + 0.6), squeeze=False,)
-    flat_axs = axs.ravel()
-    used_axs = flat_axs[:Nplots]
+    fig, axs, caxs = make_pads(Nplots, ncols, cbar=2)
 
-    #make reference hist
-    reference_counts, x_edges, y_edges = np.histogram2d(inputs[0][:, 1], inputs[0][:, 0], range=[x_range, y_range], bins=hist2d_bins)
-    populated_reference = reference_counts >= max(1, int(min_reference_count))
+    #make the hists, the first and last bins catch everything outside of the plotted range
+    x_edges, y_edges = [np.linspace(*r, b + 1) for r, b in zip((x_range, y_range), hist2d_bins)]
+    flow_edges = [np.concatenate([[-np.inf], edges, [np.inf]]) for edges in (x_edges, y_edges)]
+    counts = [np.histogram2d(arr[:, 1], arr[:, 0], bins=flow_edges)[0] for arr in inputs]
+    support = counts[0] >= max(1, int(min_reference_count))
+    plotted = support[1:-1, 1:-1]
 
-    #Now make the ratio hist
-    ratio_maps = []
-    for arr in inputs[1:]:
-        comparison_counts, _, _ = np.histogram2d(arr[:, 1], arr[:, 0], range=[x_range, y_range], bins=hist2d_bins)
-        ratio_map = np.full_like(comparison_counts, np.nan, dtype=float)
-        np.divide(reference_counts - comparison_counts, reference_counts, out=ratio_map, where=populated_reference & (reference_counts > 0.0),)
-        ratio_maps.append(ratio_map)
+    #Now make the ratio hist inside the support, and the density of the generated entries outside of it
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio_maps = [np.where(support, (counts[0] - c) / counts[0], np.nan)[1:-1, 1:-1] for c in counts[1:]]
+    outside_maps = [np.where(~support & (c > 0), c / Njet, np.nan)[1:-1, 1:-1] for c in counts[1:]]
 
     #Add some maxes to the changes
     vmax = _symmetric_limit(ratio_maps, fallback=1.0)
     if max_abs_diff is not None and max_abs_diff > 0:
         vmax = min(vmax, float(max_abs_diff))
     norm = mcolors.TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
-    cmap = plt.get_cmap("coolwarm").copy()
-    cmap.set_bad(color="#d9d9d9")
+    outside_norm = mcolors.LogNorm(1/Njet, max([10/Njet] + [np.nanmax(m) for m in outside_maps if np.any(m > 0)])) #from a single entry, at least a decade
+    outside_cmap = mcolors.ListedColormap(plt.get_cmap("Greys")(np.linspace(0.4, 1.0, 256))) #not a hue of the other scale, also for the colour-blind
+
+    #Outline of the support, the bin edges where it changes
+    padded = np.pad(plotted, 1)
+    xv, yv = np.nonzero(padded[1:, 1:-1] != padded[:-1, 1:-1])
+    xh, yh = np.nonzero(padded[1:-1, 1:] != padded[1:-1, :-1])
 
     #make plot
-    last_image = None
-    for jj, ratio_map in enumerate(ratio_maps):
-        ax = used_axs[jj]
-        last_image = ax.imshow(ratio_map.T, origin="lower", extent=[x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]], aspect="auto", cmap=cmap, norm=norm,)
-        ax.set_title(comparison_labels[jj] if jj < len(comparison_labels) else f"sample_{jj + 1}", pad=8, fontsize=10)
-        ax.set_xlabel(r"$\log(1/\Delta R)$")
-        ax.set_ylabel(r"$\log(k_t)$")
+    for jj, (ratio_map, outside_map) in enumerate(zip(ratio_maps, outside_maps)):
+        ax = axs[jj]
+        extent = [x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]]
+        image = ax.imshow(ratio_map.T, origin="lower", extent=extent, aspect="auto", cmap="coolwarm", norm=norm,)
+        outside_image = ax.imshow(outside_map.T, origin="lower", extent=extent, aspect="auto", cmap=outside_cmap, norm=outside_norm,)
+        ax.vlines(x_edges[xv], y_edges[yv], y_edges[yv + 1], color="black", lw=0.8)
+        ax.hlines(y_edges[yh], x_edges[xh], x_edges[xh + 1], color="black", lw=0.8)
+        ax.set_title(title)
+        ax.set_xlabel(get_label("log_inv_delta_R"))
+        ax.set_ylabel(get_label("log_kt"))
+
+        #Save some metrics
+        metrics = hist_metrics(counts[0], counts[jj+1]) #unweighted counts, sumw2 = counts
+        metrics["frac_outside"] = counts[jj+1][~support].sum() / counts[jj+1].sum()
+        mean_diff = (ratio_map[~np.isnan(ratio_map)]**2).mean()
+        store_hist_metrics(None if results is None else results[jj], name, metrics, label=labels[jj+1])
+        if results is not None: results[jj][f"{name}_mean_diff"]=mean_diff
+        print("lund_mean_diff", mean_diff, "target frac_outside", counts[0][~support].sum() / counts[0].sum())
+        ax.text(0.96, 0.95, labels[jj+1], ha="right", va="top", transform=ax.transAxes)
+        ax.text(0.96, 0.87, f"{get_label('outside')}: {100*metrics['frac_outside']:.2g}%", ha="right", va="top", transform=ax.transAxes, fontsize="small", color=outside_cmap(0.8))
+
+        # Add colorbars
+        fig.colorbar(image, cax=caxs[jj][1], extend="min" if vmax==1 else "both", label=get_label("lund_ratio"))
+        fig.colorbar(outside_image, cax=caxs[jj][0], label=get_label("lund_outside"))
+        caxs[jj][0].yaxis.set_minor_formatter(ticker.NullFormatter())
 
     #If instead of plot filling in with a text saying not available
     for offset, (label, reason) in enumerate(unavailable_notes):
-        ax = used_axs[Nin-1 + offset]
+        ax = axs[Nin-1 + offset]
         ax.set_title(label)
-        ax.text(0.5, 0.5, f"Plot unavailable\n{reason}", ha="center", va="center", transform=ax.transAxes, fontsize=10, wrap=True,)
+        ax.text(0.5, 0.5, f"Plot unavailable\n{reason}", ha="center", va="center", transform=ax.transAxes, fontsize=8, wrap=True,)
         ax.set_xticks([])
         ax.set_yticks([])
-        ax.set_visible(False)
-
-    # Add colorbar to last hist
-    if last_image is not None:
-        cbar = fig.colorbar(last_image, ax=used_axs.tolist(), fraction=0.022, pad=0.055, extend="both")
-        cbar.set_label(r"$(original - generated) / original$")
-
-    #Add label
-    fig.suptitle(title, fontsize=14, y=0.985)
-    note_lines = _plot_note_from_common(common_items, unavailable_notes)
-    note_lines.append(f"Masked original bins with < {max(1, int(min_reference_count))} entries; color clipped at +/- {vmax:.3g}")
-    bottom_margin = 0.13 if note_lines else 0.09
-    fig.subplots_adjust(left=0.08, right=0.88, bottom=bottom_margin, top=0.90, wspace=0.30, hspace=0.55)
-    if note_lines:
-        fig.text(0.08, 0.025, _wrapped_note(note_lines, width=150), ha="left", va="bottom", fontsize=8,)
-
-    #Save some metrics
-    store_hist_metrics(results, name, hist_metrics(reference_counts, comparison_counts)) #unweighted counts, sumw2 = counts
-    if results is not None: results[f"{name}_mean_diff"]=(ratio_map[~np.isnan(ratio_map)]**2).mean()
-    print("lund_mean_diff",(ratio_map[~np.isnan(ratio_map)]**2).mean())
+        for cax in caxs[Nin-1 + offset]: cax.set_visible(False)
 
     #save
-    fig.savefig(os.path.join(out_dir, name + ".png"), bbox_inches="tight")
-    fig.savefig(os.path.join(out_dir, name + ".pdf"), bbox_inches="tight")
-    plt.close(fig)
-    print(f"Plotting lund-plot to {out_dir}/{name}.pdf")
-
+    save_fig(fig, out_dir, name, panels=labels[1:Nin])
 
 def EEC_plot(plot_inputs, results=None, labels=["original","generated","predicted"], out_dir="./Plots/", chunk_size=1000,):
     '''
     EEC(R) = 1/pt(jet) sum pt_i pt_j delta(R - R_ij)
     Drawn twice: linear R bins (EEC) and logarithmic R bins (EEC_logx), the latter divided by each bin's width in R.
     '''
-    linestyles=["-","--","-.",":"]
     binnings = {"EEC": np.linspace(0, 1.2, 101), "EEC_logx": np.geomspace(1e-4, 1.2, 101)}
 
     eps=1e-12
@@ -800,19 +645,16 @@ def EEC_plot(plot_inputs, results=None, labels=["original","generated","predicte
             EEC[name].append(hists[name])
             EEC_w2[name].append(hist_w2[name])
 
-    store_hist_metrics(results, "EEC", hist_metrics(EEC["EEC"][0], EEC["EEC"][1], EEC_w2["EEC"][0], EEC_w2["EEC"][1]))
+    for jj in range(1, len(plot_inputs)):
+        store_hist_metrics(None if results is None else results[jj-1], "EEC", hist_metrics(EEC["EEC"][0], EEC["EEC"][jj], EEC_w2["EEC"][0], EEC_w2["EEC"][jj]), label=labels[jj])
 
     #Plot the filled histograms with a ratio panel, as bin centres weighted by their contents
     for name, edges in binnings.items():
-        fig, (ax, rax) = plt.subplots(2, 1, figsize=(8.0,8.0), sharex=True, height_ratios=[3, 1], gridspec_kw={"hspace": 0.0})
+        fig, (ax,), (rax,) = make_pads(1, ratio=True)
         centres = [0.5*(edges[:-1] + edges[1:]) for _ in EEC[name]]
-        hist_with_ratio(ax, rax, centres, labels, linestyles, None, "R", bins=edges, weights=EEC[name], sumw2_ref=EEC_w2[name][0])
-        ax.set_ylabel("EEC(R)")
+        hist_with_ratio(ax, rax, centres, labels, LINESTYLES, None, "R", bins=edges, weights=EEC[name], sumw2_ref=EEC_w2[name][0], ylabel="EEC")
         if name == "EEC_logx": ax.set_xscale("log")
-        fig.savefig(os.path.join(out_dir,name+".png"))
-        fig.savefig(os.path.join(out_dir,name+".pdf"))
-        plt.close(fig)
-        print(f"Plotting EEC to {out_dir}/{name}.pdf")
+        save_fig(fig, out_dir, name)
 
     return
 
@@ -824,7 +666,6 @@ def E3C_plot(plot_inputs, results=None, labels=["original","generated","predicte
     trimmed to the largest multiplicity in the chunk and holding about max_triplets entries.
     Drawn twice: linear R_L bins (E3C) and logarithmic R_L bins (E3C_logx), the latter divided by each bin's width in R_L.
     '''
-    linestyles=["-","--","-.",":"]
     binnings = {"E3C": np.linspace(0, 1.2, 101), "E3C_logx": np.geomspace(1e-4, 1.2, 101)}
 
     eps=1e-12
@@ -888,21 +729,18 @@ def E3C_plot(plot_inputs, results=None, labels=["original","generated","predicte
             E3C_w2[name].append(hist_w2[name])
 
     peaks = {name: max(float(np.max(h)) for h in hs) for name, hs in E3C.items()}
-    store_hist_metrics(results, "E3C", hist_metrics(E3C["E3C"][0], E3C["E3C"][1], E3C_w2["E3C"][0], E3C_w2["E3C"][1]))
+    for jj in range(1, len(plot_inputs)):
+        store_hist_metrics(None if results is None else results[jj-1], "E3C", hist_metrics(E3C["E3C"][0], E3C["E3C"][jj], E3C_w2["E3C"][0], E3C_w2["E3C"][jj]), label=labels[jj])
 
     #Plot the filled histograms with a ratio panel, as bin centres weighted by their contents
     for name, edges in binnings.items():
-        fig, (ax, rax) = plt.subplots(2, 1, figsize=(8.0,8.0), sharex=True, height_ratios=[3, 1], gridspec_kw={"hspace": 0.0})
+        fig, (ax,), (rax,) = make_pads(1, ratio=True)
         centres = [0.5*(edges[:-1] + edges[1:]) for _ in E3C[name]]
-        hist_with_ratio(ax, rax, centres, labels, linestyles, None, r"$R_L$", bins=edges, weights=E3C[name], sumw2_ref=E3C_w2[name][0])
-        ax.set_ylabel(r"E3C($R_L$)")
+        hist_with_ratio(ax, rax, centres, labels, LINESTYLES, None, "R_L", bins=edges, weights=E3C[name], sumw2_ref=E3C_w2[name][0], ylabel="E3C")
         if name == "E3C_logx": ax.set_xscale("log")
         #Bins holding only vanishingly small triplet weights would otherwise stretch the log axis by tens of decades
         if peaks[name] > 0: ax.set_ylim(bottom=peaks[name]*1e-6)
-        fig.savefig(os.path.join(out_dir,name+".png"))
-        fig.savefig(os.path.join(out_dir,name+".pdf"))
-        plt.close(fig)
-        print(f"Plotting E3C to {out_dir}/{name}.pdf")
+        save_fig(fig, out_dir, name)
 
     return
 
@@ -911,29 +749,9 @@ def highlevel_plot(plot_inputs, results=None, labels=["original","generated","pr
     Plot with the consitient multiplicity, jet-pt, jet-mass, DR(const, j), and etc
     '''
 
-    linestyles=["-","--","-.",":"]
-    Nplots=12
-    Ncols=6
-    Nrows = int(np.ceil(Nplots/Ncols))
-
-    fig = plt.figure(figsize=(4.0*Ncols, 5.0*Nrows))
-    subfigs = fig.subfigures(Nrows, Ncols).ravel()
-    outer = fig.add_gridspec(Nrows, Ncols)
-    axs_list, rax_list = [], []
-    for ip in range(Nplots):
-        inner = outer[ip // Ncols, ip % Ncols].subgridspec(2, 1, height_ratios=[3, 1], hspace=0.0) #subgridspec splits the "outer" plot into 2
-        axs_list.append(fig.add_subplot(inner[0])) #create main plot
-        rax_list.append(fig.add_subplot(inner[1], sharex=axs_list[-1])) #creates ratio plot with shared axis
-
-    '''   
-    fig = plt.figure(figsize=(4.0*Ncols, 5.0*Nrows), layout="constrained")
-    subfigs = fig.subfigures(Nrows, Ncols).ravel()
-    axs_list, rax_list = [], []
-    for sf in subfigs[:Nplots]:
-        ax, rax = sf.subplots(2, 1, sharex=True, height_ratios=[3, 1], gridspec_kw={"hspace": 0.0})
-        axs_list.append(ax)
-        rax_list.append(rax)
-    '''
+    names = ["jet_pt", "jet_mass", "jet_eta", "const_dphi", "const_deta", "const_dR", "multiplicity", "tau21", "tau32", "d2", "msd", "log_m2_pt2"]
+    Nplots=len(names)
+    fig, axs_list, rax_list = make_pads(Nplots, ratio=True)
 
     eps = 1e-12
     plots=[ [] for _ in range(Nplots)]
@@ -1015,28 +833,23 @@ def highlevel_plot(plot_inputs, results=None, labels=["original","generated","pr
             maxs[ii]=max(maxs[ii],np.max(plots[ii][jj]))
 
     #Plot stuff
-    names = ["jet_pt", "jet_mass", "jet_eta", "const_dphi", "const_deta", "const_dR", "multiplicity", "tau21", "tau32", "d2", "msd", "log_m2_pt2"]
-    metrics = {}
-    for ip, xlabel in zip(range(0,Nplots), [r"$p_{T}$", r"$m$",r"$\eta$",r"$\Delta\phi$",r"$\Delta\eta$",r"$\Delta R(Constituent, jet-axis)$","Multiplicity",r"$\tau_{21}$", r"$\tau_{32}$", r"$D_2^{(\beta=1)}$", r"$m_{SD}$", r"$log(m^2/p_{T}^2)$"]):
+    metrics = [{} for _ in plot_inputs[1:]]
+    for ip, key in enumerate(names):
         #Integer multiplicity gets one bin per value, equal-width bins would alternately catch one and two values
-        bins = np.arange(mins[ip]-0.5, maxs[ip]+1.5) if xlabel=="Multiplicity" else 20
-        counts, _ = hist_with_ratio(axs_list[ip], rax_list[ip], plots[ip], labels, linestyles, (mins[ip], maxs[ip]), xlabel, bins=bins)
-        metrics[names[ip]] = hist_metrics(counts[0], counts[1])
+        bins = np.arange(mins[ip]-0.5, maxs[ip]+1.5) if key=="multiplicity" else 20
+        counts, _ = hist_with_ratio(axs_list[ip], rax_list[ip], plots[ip], labels, LINESTYLES, (mins[ip], maxs[ip]), key, bins=bins)
+        for jj, m in enumerate(metrics): m[key] = hist_metrics(counts[0], counts[jj+1])
 
     #Save the metrics of each observable, dict over observables of dicts {chi2_dof, JSD, hellinger, TV, ...}
-    for key, m in metrics.items(): print(f"highlevel {key}", " ".join(f"{k} {v:.4g}" for k, v in m.items()))
-    if results is not None: results["highlevel_metrics"]=metrics
+    for jj, ms in enumerate(metrics):
+        for key, m in ms.items(): print(f"{labels[jj+1]} highlevel {key}", " ".join(f"{k} {v:.4g}" for k, v in m.items()))
+        if results is not None: results[jj]["highlevel_metrics"]=ms
 
-    name = "highlevel"
-    fig.tight_layout()
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting high-level observables to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, "highlevel", panels=names)
 
     return
 
-def lund_graph_plot(graphs, labels=["original","generated","predicted"], out_dir="./Plots/", name="lund_graph", Nexamples=4, seed=0):
+def lund_graph_plot(graphs, labels=["original","generated","predicted"], out_dir="./Plots/", name="lund_graph", Nexamples=3, seed=0):
     '''
     Representative Lund graphs (see helpers_lundtree.lund_graph), one row per sample and one column per jet. The columns are the
     same jets in every sample (the same conditioning jet for conditional models), drawn among the original jets with a typical
@@ -1054,14 +867,16 @@ def lund_graph_plot(graphs, labels=["original","generated","predicted"], out_dir
     drawn = drawn[np.all(np.isfinite(drawn), axis=-1)]
     lims = np.percentile(drawn, [0.5, 99.5], axis=0) if len(drawn) else np.array([[-1.0, -1.0], [1.0, 1.0]])
     margin = 0.05*(lims[1] - lims[0]) + 0.1
+    lims[0, 0] -= 0.3*(lims[1, 0] - lims[0, 0]) #room for the legend below
     max_depth = max([int(gs[ii]["depth"].max()) for gs in graphs for ii in examples if len(gs[ii]["depth"])] + [1])
     norm = mcolors.Normalize(vmin=0, vmax=max_depth)
     cmap = plt.get_cmap("viridis")
 
-    fig, axs = plt.subplots(Nin, len(examples), figsize=(4.0*len(examples)+1.5, 3.6*Nin), squeeze=False, sharex=True, sharey=True, constrained_layout=True)
+    fig, axs, caxs = make_pads(Nin*len(examples), len(examples), cbar=1)
+    panels = []
     for jj, gs in enumerate(graphs):
         for kk, index in enumerate(examples):
-            ax = axs[jj, kk]
+            ax, (cax,) = axs[jj*len(examples) + kk], caxs[jj*len(examples) + kk]
             g = gs[index]
             x, y = g["points"][:, 1], g["points"][:, 0]
 
@@ -1075,27 +890,24 @@ def lund_graph_plot(graphs, labels=["original","generated","predicted"], out_dir
             primary = g["primary"]
             ax.scatter(x[~primary], y[~primary], c=g["depth"][~primary], cmap=cmap, norm=norm, s=18, zorder=3)
             ax.scatter(x[primary], y[primary], c=g["depth"][primary], cmap=cmap, norm=norm, s=45, edgecolors="black", linewidths=1.0, zorder=4)
-            if len(x): ax.scatter(x[:1], y[:1], marker="*", s=180, color="C3", edgecolors="black", linewidths=0.5, zorder=5)
+            if len(x): ax.scatter(x[:1], y[:1], marker="*", s=110, color="red", edgecolors="black", linewidths=0.5, zorder=5)
 
-            ax.set_title(f"{str(labels[jj]).splitlines()[0]}: jet {index}, {len(x)} splits", fontsize=9)
-            ax.set_xlabel(r"$\log(1/\Delta R)$")
-            ax.set_ylabel(r"$\log(k_t)$")
+            ax.set_title(f"Jet {index}, {len(x)} splits")
+            ax.text(0.96, 0.95, labels[jj], ha="right", va="top", transform=ax.transAxes)
+            ax.set_xlabel(get_label("log_inv_delta_R"))
+            ax.set_ylabel(get_label("log_kt"))
+            ax.set_xlim(lims[0, 1] - margin[1], lims[1, 1] + margin[1])
+            ax.set_ylim(lims[0, 0] - margin[0], lims[1, 0] + margin[0])
 
-    #Legend and depth colour bar
-    handles = [plt.Line2D([], [], marker="*", color="C3", markeredgecolor="black", linestyle="", markersize=12, label="first split"),
-               plt.Line2D([], [], marker="o", color="grey", markeredgecolor="black", linestyle="-", lw=1.5, label="primary")]
-    if full: handles.append(plt.Line2D([], [], marker="o", color="grey", linestyle="-", lw=0.8, markersize=4, label="secondary"))
-    axs[0, 0].legend(handles=handles, fontsize=8, loc="lower left")
-    axs[0, 0].set_xlim(lims[0, 1] - margin[1], lims[1, 1] + margin[1])
-    axs[0, 0].set_ylim(lims[0, 0] - margin[0], lims[1, 0] + margin[0])
-    cbar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axs, fraction=0.02, pad=0.01)
-    cbar.set_label("Depth in tree" if full else "Primary emission index")
-    fig.suptitle("Lund Tree Graphs" if full else "Primary Lund Plane Graphs (no full tree in ktdr)", fontsize=14)
+            #Legend and depth colour bar
+            ax.plot([], [], marker="*", color="red", markeredgecolor="black", markeredgewidth=0.5, linestyle="", markersize=9, label=get_label("first_split"))
+            ax.plot([], [], marker="o", color="grey", markeredgecolor="black", lw=1.5, markersize=6, label=get_label("primary"))
+            if full: ax.plot([], [], marker="o", color="grey", lw=0.8, markersize=4, label=get_label("secondary"))
+            fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, label=get_label("depth" if full else "depth_primary"))
+            cax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+            panels.append(f"{labels[jj]}_jet{index}")
 
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting Lund graphs to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=panels, loc="lower left")
 
 def lund_graph_tree_plot(graphs, labels=["original","generated","predicted"], out_dir="./Plots/", name="lund_graph_tree", Nexamples=2, seed=0):
     '''
@@ -1106,46 +918,42 @@ def lund_graph_tree_plot(graphs, labels=["original","generated","predicted"], ou
     z is unknown (grey) for ktdr graphs.
     '''
     examples = _representative_jets(graphs, Nexamples, seed)
-    features = [(r"$\Delta R$", lambda g: np.exp(-g["points"][:, 1]), (0.0, 1.0)),
-                (r"$z$", lambda g: g["z"], (0.0, 0.5)),
-                (r"$\log_{10}(k_T)$", lambda g: g["points"][:, 0] / np.log(10), (-3.0, 2.0))]
+    features = [("dR", lambda g: np.exp(-g["points"][:, 1]), (0.0, 1.0)),
+                ("z", lambda g: g["z"], (0.0, 0.5)),
+                ("log10_kt", lambda g: g["points"][:, 0] / np.log(10), (-3.0, 2.0))]
     cmap = plt.get_cmap("viridis").copy()
     cmap.set_bad(color="lightgrey")
 
-    Nrows = len(examples) * len(graphs)
-    fig, axs = plt.subplots(Nrows, len(features), figsize=(5.0*len(features), 4.2*Nrows + 0.8), squeeze=False, constrained_layout=True)
+    fig, axs, caxs = make_pads(len(examples)*len(graphs)*len(features), len(features), cbar=1)
+    panels = []
     for kk, index in enumerate(examples):
         for jj, gs in enumerate(graphs):
             row = kk*len(graphs) + jj
             g = gs[index]
             pos = _tree_layout(g["parent"])
-            for col, (label, values, vrange) in enumerate(features):
-                ax = axs[row, col]
+            for col, (feature, values, vrange) in enumerate(features):
+                ax, (cax,) = axs[row*len(features) + col], caxs[row*len(features) + col]
 
                 #Edges child -> parent split, the primary chain in red with arrows away from the first split
                 for child in np.flatnonzero(g["parent"] >= 0):
                     parent = g["parent"][child]
                     if g["primary"][child]:
-                        ax.annotate("", xy=pos[child], xytext=pos[parent], arrowprops=dict(arrowstyle="-|>", color="red", lw=2.0, shrinkA=4, shrinkB=4), zorder=2)
+                        ax.annotate("", xy=pos[child], xytext=pos[parent], arrowprops=dict(arrowstyle="-|>", color="red", lw=1.5, mutation_scale=8, shrinkA=3, shrinkB=3), zorder=2)
                     else:
                         ax.plot(pos[[parent, child], 0], pos[[parent, child], 1], color="black", lw=1.0, zorder=1)
 
                 #Nodes coloured by the feature
-                ax.scatter(pos[:, 0], pos[:, 1], c=np.ma.masked_invalid(values(g)), cmap=cmap, norm=mcolors.Normalize(*vrange), s=90, edgecolors="white", linewidths=0.6, zorder=3, plotnonfinite=True)
+                ax.scatter(pos[:, 0], pos[:, 1], c=np.ma.masked_invalid(values(g)), cmap=cmap, norm=mcolors.Normalize(*vrange), s=40, edgecolors="white", linewidths=0.6, zorder=3, plotnonfinite=True)
                 ax.set_aspect("equal", adjustable="datalim")
                 ax.axis("off")
-            axs[row, 1].set_title(f"{str(labels[jj]).splitlines()[0]}: jet {index}, {len(g['parent'])} splits", fontsize=11)
 
-    #Legend and one horizontal colour bar per feature
-    axs[0, 0].legend(handles=[plt.Line2D([], [], color="red", lw=2.0, label="Primary LJP")], loc="upper left", fontsize=10)
-    for col, (label, _, vrange) in enumerate(features):
-        cbar = fig.colorbar(plt.cm.ScalarMappable(norm=mcolors.Normalize(*vrange), cmap=cmap), ax=axs[:, col], orientation="horizontal", fraction=0.03, pad=0.02)
-        cbar.set_label(label, fontsize=14)
+                #Legend and colour bar
+                ax.set_title(f"{labels[jj]}, jet {index}")
+                ax.plot([], [], color="red", lw=1.5, label=get_label("lund_primary"))
+                fig.colorbar(plt.cm.ScalarMappable(norm=mcolors.Normalize(*vrange), cmap=cmap), cax=cax, label=get_label(feature))
+                panels.append(f"{labels[jj]}_jet{index}_{feature}")
 
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting Lund tree graphs to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=panels, loc=(0, -0.15)) #in the margin below, the nodes can be anywhere in the pad
 
 def lund_topology_plot(graphs, results=None, labels=["original","generated","predicted"], out_dir="./Plots/", name="lund_topology"):
     '''
@@ -1153,52 +961,37 @@ def lund_topology_plot(graphs, results=None, labels=["original","generated","pre
     results["lundgraph_metrics"] and results["lundgraph_frac_wider_child"] for the first generated sample.
     Observables that need the full tree are skipped for primary-only (ktdr) graphs.
     '''
-    linestyles=["-","--","-.",":"]
-    xlabels = {
-        "n_splits": "Number of splits", "n_primary": "Number of primary splits", "n_secondary_planes": "Number of secondary planes",
-        "max_depth": "Maximum split depth", "mean_leaf_depth": "Mean leaf depth", "primary_fraction": "Primary fraction of splits",
-        "split_depth": "Split depth", "edge_dlog_inv_dR": r"Edge $\Delta\log(1/\Delta R)$ (child - parent)", "edge_dlog_kt": r"Edge $\Delta\log(k_t)$ (child - parent)",
-    }
+    names = ["n_splits", "n_primary", "n_secondary_planes", "max_depth", "mean_leaf_depth", "primary_fraction", "split_depth", "edge_dlog_inv_dR", "edge_dlog_kt"]
     integer = ["n_splits", "n_primary", "n_secondary_planes", "max_depth", "split_depth"]
 
     #Per sample arrays of each observable, per jet for scalars and concatenated for per-split/per-edge arrays
     topologies = [[helpers_lundtree.graph_topology(g) for g in gs] for gs in graphs]
     plots = {}
-    for key in xlabels:
+    for key in names:
         arrays = [np.concatenate([np.atleast_1d(t[key]) for t in ts] + [np.zeros(0)]).astype(float) for ts in topologies]
         arrays = [a[np.isfinite(a)] for a in arrays]
         if all(len(a) > 0 for a in arrays): plots[key] = arrays
 
-    Nplots=len(plots)
-    Ncols=min(Nplots, 5)
-    Nrows=int(np.ceil(Nplots/Ncols))
-    fig = plt.figure(figsize=(4.0*Ncols, 5.0*Nrows))
-    outer = fig.add_gridspec(Nrows, Ncols)
-    metrics = {}
+    fig, axs, raxs = make_pads(len(plots), ratio=True)
+    metrics = [{} for _ in graphs[1:]]
     for ip, (key, arrays) in enumerate(plots.items()):
-        inner = outer[ip // Ncols, ip % Ncols].subgridspec(2, 1, height_ratios=[3, 1], hspace=0.0)
-        ax = fig.add_subplot(inner[0])
-        rax = fig.add_subplot(inner[1], sharex=ax)
         lo, hi = min(np.min(a) for a in arrays), max(np.max(a) for a in arrays)
         bins = np.arange(lo-0.5, hi+1.5) if key in integer else 20
-        counts, _ = hist_with_ratio(ax, rax, arrays, labels, linestyles, (lo, hi), xlabels[key], bins=bins)
-        metrics[key] = hist_metrics(counts[0], counts[1])
+        counts, _ = hist_with_ratio(axs[ip], raxs[ip], arrays, labels, LINESTYLES, (lo, hi), key, bins=bins)
+        for jj, m in enumerate(metrics): m[key] = hist_metrics(counts[0], counts[jj+1])
 
     #Children wider than their parent split
     frac_wider = [float(np.mean(a < 0)) for a in plots["edge_dlog_inv_dR"]] if "edge_dlog_inv_dR" in plots else []
-    for label, frac in zip(labels, frac_wider): print(f"{str(label).splitlines()[0]}: fraction of Lund-graph children wider than their parent {frac:.4f}")
+    for label, frac in zip(labels, frac_wider): print(f"{label}: fraction of Lund-graph children wider than their parent {frac:.4f}")
 
     #Save the metrics of each observable, dict over observables of dicts {chi2_dof, JSD, hellinger, TV, ...}
-    for key, m in metrics.items(): print(f"lundgraph {key}", " ".join(f"{k} {v:.4g}" for k, v in m.items()))
-    if results is not None:
-        results["lundgraph_metrics"]=metrics
-        if len(frac_wider) > 1: results["lundgraph_frac_wider_child"]=frac_wider[1]
+    for jj, ms in enumerate(metrics):
+        for key, m in ms.items(): print(f"{labels[jj+1]} lundgraph {key}", " ".join(f"{k} {v:.4g}" for k, v in m.items()))
+        if results is not None:
+            results[jj]["lundgraph_metrics"]=ms
+            if len(frac_wider) > 1: results[jj]["lundgraph_frac_wider_child"]=frac_wider[jj+1]
 
-    fig.tight_layout()
-    fig.savefig(os.path.join(out_dir,name+".png"))
-    fig.savefig(os.path.join(out_dir,name+".pdf"))
-    plt.close(fig)
-    print(f"Plotting Lund-graph topology to {out_dir}/{name}.pdf")
+    save_fig(fig, out_dir, name, panels=list(plots))
 
 # ---------------------------------------------------------------------
 # Main validation function which runs all the plots
@@ -1377,18 +1170,56 @@ def load_validation_samples(path):
       "saved_args": json.loads(str(data["args"])) if "args" in data else {},
   }
 
+def combine_validation_samples(runs, labels):
+  """
+  Combine [(args, samples), ...] of several runs, with samples from load_validation_samples, into the arguments of plot_validation_samples
+  which overlays them. The target is the original of the first run, and all are cut to the same number of jets. Runs with a different
+  input format or preprocessing are compared through their constituent 4-vectors, so without the plots specific to one format.
+  """
+  args = argparse.Namespace(**vars(runs[0][0]))
+  targets = {(run_args.test_file, run_args.num_constituents) for run_args, _ in runs}
+  if len(targets) > 1: print(f"WARNING: different test files or numbers of constituents {targets}, using the target of {labels[0]}", flush=True)
+
+  #The original of the first run, then one generated sample per run, each with its own jets and arguments
+  Njet = min(len(samples["original"]) for _, samples in runs)
+  inputs = [(args, runs[0][1]["original"], runs[0][1]["jet_list"])] + [(run_args, samples["generated"][0], samples["jet_list"]) for run_args, samples in runs]
+  arrays = [X if X is None else X[:Njet] for _, X, _ in inputs]
+  jet_list = [jets if jets is None else jets[:Njet] for _, _, jets in inputs]
+
+  if len({(run_args.input_format, run_args.preprocess) for run_args, _ in runs}) > 1:
+    arrays = [X if X is None else helpers.make_constituents(X, jets, run_args.input_format, run_args.preprocess) for (run_args, _, _), X, jets in zip(inputs, arrays, jet_list)]
+    args.input_format, args.preprocess = "4vec", None
+
+  reasons = [samples["unavailable_reasons"][0] for _, samples in runs]
+  return {"args": args, "original": arrays[0], "generated": arrays[1:], "jet_list": jet_list, "labels": ["original"]+labels, "unavailable_reasons": reasons}
+
 def plot_validation_samples(args, original, generated, jet_list, labels, unavailable_reasons, results=None, overwrite_metadata=False):
-  """Make all validation plots from the original and generated samples, see validate_unbinned_models."""
+  """
+  Make all validation plots from the original and generated samples, see validate_unbinned_models. Every generated sample is
+  overlaid on the same pads. jet_list is shared by all samples, or a list with one for the original and one per generated sample.
+  results is the dictionary of the first generated sample, or a list with one dictionary per generated sample.
+  """
   with torch.inference_mode():
     active_labels = [labels[0]]
     active_labels.extend( labels[imodel + 1] for imodel, g in enumerate(generated) if g is not None and imodel + 1 < len(labels))
     unavailable_notes = [ ( labels[imodel + 1] if imodel + 1 < len(labels) else f"generated_{imodel}", reason,) for imodel, reason in enumerate(unavailable_reasons) if reason is not None ]
 
+    active_labels = [get_label(label) for label in active_labels]
+
     #Save some dim info
     Njet=original.shape[0]
     Nconst=original.shape[1]
 
+    #One jet_list per sample and one results per generated sample, then leave out the unavailable ones
     if overwrite_metadata and results is None: results={}
+    if results is not None and not isinstance(results, list): results=[results]+[{} for _ in generated[1:]]
+    jet_lists = jet_list if isinstance(jet_list, list) else [jet_list]*(1+len(generated))
+    jet_lists = jet_lists[:1] + [jets for jets, g in zip(jet_lists[1:], generated) if g is not None]
+    if results is not None: results = [res for res, g in zip(results, generated) if g is not None]
+    generated = [g for g in generated if g is not None]
+    if len(generated)==0:
+      print("No generated samples available, skipping the validation plots", flush=True)
+      return
 
     #Make flat lists for plots, now is of dimension [N plot, Njet*Nconst , N features]
     original_np = original.numpy() #numpy shares memory but can delete original if want
@@ -1413,7 +1244,8 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         labels=active_labels,
         out_dir=args.plot_dir,
         name="projection_preprocess",
-        feature_labels=[f"{label} (preprocessed)" for label in PROJECTION_LABELS.get(args.input_format, [])],
+        feature_labels=PROJECTION_LABELS.get(args.input_format, []),
+        xlabel_suffix=" (preprocessed)",
         unavailable_notes=unavailable_notes,
         results=results,
       )
@@ -1449,14 +1281,11 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
           results=results,
       )
 
-      #The jet direction and pT come from the conditioning jet
-      root_kinematics = jet_list.numpy().astype(np.float64)[:, :3]
-
-      #Reconstruct the constituent 4-vectors for the jet-level plots
-      summaries = [helpers_lundtree.summarize_trees(p, root_kinematics) for p in plot_inputs]
-      for summary, label in zip(summaries, labels):
+      #Reconstruct the constituent 4-vectors for the jet-level plots, the jet direction and pT come from the conditioning jet
+      summaries = [helpers_lundtree.summarize_trees(p, jets.numpy().astype(np.float64)[:, :3]) for p, jets in zip(plot_inputs, jet_lists)]
+      for jj, (summary, label) in enumerate(zip(summaries, active_labels)):
         print(f"{label}: {summary['failed']}/{len(summary['tokens'])} trees could not be reconstructed", flush=True)
-        if results and label != labels[0]: results["frac_unreconstructed"] = summary["failed"]/len(summary["tokens"])
+        if results and jj>0: results[jj-1]["frac_unreconstructed"] = summary["failed"]/len(summary["tokens"])
       constituent_inputs = [summary["constituents"] for summary in summaries]
       lund_graphs, lund_inputs, lund_full_inputs=[summary["graphs"] for summary in summaries], [summary["primary"] for summary in summaries], [summary["full"] for summary in summaries]
 
@@ -1482,8 +1311,8 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
       #Clear memory and remake
       for p in plot_inputs: del p
 
-      original_np=helpers.make_absolute_constituents(original_np,jet_list.numpy())
-      generated_np = [helpers.make_absolute_constituents(g,jet_list.numpy()) for g in generated_np]
+      original_np=helpers.make_absolute_constituents(original_np,jet_lists[0].numpy())
+      generated_np = [helpers.make_absolute_constituents(g,jets.numpy()) for g, jets in zip(generated_np, jet_lists[1:])]
       plot_inputs = [original_np] + generated_np
 
       constituent_inputs=plot_inputs
@@ -1577,7 +1406,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         hist2d_shape=args.hist2d_shape,
         unavailable_notes=unavailable_notes,
         name="lund_primary",
-        title="Primary Lund Plane Distribution",
+        title=get_label("lund_primary"),
     )
 
     lund_plot_ratio(
@@ -1594,7 +1423,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         min_reference_count=args.hist_ratio_min_count,
         max_abs_diff=args.hist_ratio_vmax,
         name="lund_primary_ratio",
-        title="Primary Lund Plane Fractional Difference",
+        title=get_label("lund_primary"),
     )
 
     #Full Lund plane, every split of the tree (not available for ktdr)
@@ -1610,7 +1439,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
           hist2d_shape=args.hist2d_shape,
           unavailable_notes=unavailable_notes,
           name="lund_full",
-          title="Full Lund Plane Distribution",
+          title=get_label("lund_full"),
       )
 
       lund_plot_ratio(
@@ -1627,7 +1456,7 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
         min_reference_count=args.hist_ratio_min_count,
         max_abs_diff=args.hist_ratio_vmax,
         name="lund_full_ratio",
-        title="Full Lund Plane Fractional Difference",
+        title=get_label("lund_full"),
     )
 
     #Representative Lund-tree graphs and their topology
@@ -1636,4 +1465,4 @@ def plot_validation_samples(args, original, generated, jet_list, labels, unavail
     lund_topology_plot(lund_graphs, results, labels=active_labels, out_dir=args.plot_dir)
 
     if overwrite_metadata:
-        helpers.update_result_metadata(args, results)
+        helpers.update_result_metadata(args, results[0])
